@@ -29,7 +29,7 @@ public final class ConnectFrame extends JFrame {
     private final JTextField roomField = new JTextField("general", 20);
 
     public ConnectFrame() {
-        super("E2EE Chat - Connect (Phase J1)");
+        super("E2EE Chat - Connect");
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
         setResizable(false);
         buildUi();
@@ -42,12 +42,14 @@ public final class ConnectFrame extends JFrame {
         root.setBackground(DarkTheme.BG_PANEL);
         root.setBorder(BorderFactory.createEmptyBorder(16, 18, 16, 18));
 
-        JLabel banner = new JLabel("TEMPORARY PLAINTEXT PREVIEW (Phase J1) - E2EE arrives in Phase J2");
+        JLabel banner = new JLabel("E2EE Chat (RSA-2048 OAEP + AES-256-GCM + ECDSA P-256)");
         banner.setOpaque(true);
-        banner.setBackground(DarkTheme.WARNING_BG);
-        banner.setForeground(DarkTheme.WARNING_FG);
+        banner.setBackground(DarkTheme.BG_SURFACE);
+        banner.setForeground(DarkTheme.ACCENT);
         banner.setFont(DarkTheme.UI_FONT_BOLD);
-        banner.setBorder(BorderFactory.createEmptyBorder(8, 10, 8, 10));
+        banner.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
+                BorderFactory.createEmptyBorder(8, 10, 8, 10)));
         root.add(banner, BorderLayout.NORTH);
 
         JPanel form = new JPanel(new GridBagLayout());

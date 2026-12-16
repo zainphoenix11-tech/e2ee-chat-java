@@ -24,6 +24,9 @@ public interface ChatClientListener {
     default void onEnvelope(Envelope envelope, byte[] rawPayload) {
     }
 
+    default void onEnvelopeSent(Envelope envelope, byte[] rawPayload) {
+    }
+
     default void onError(String message) {
     }
 }

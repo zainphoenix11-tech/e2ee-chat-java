@@ -128,7 +128,11 @@ public final class ChatClient implements Closeable {
     }
 
     public void sendEnvelope(Envelope envelope) throws IOException {
-        sendRawFrame(envelope.toPayload());
+        byte[] payload = envelope.toPayload();
+        sendRawFrame(payload);
+        for (ChatClientListener listener : listeners) {
+            listener.onEnvelopeSent(envelope, payload);
+        }
     }
 
     public void sendRawFrame(byte[] payload) throws IOException {
@@ -174,8 +178,9 @@ public final class ChatClient implements Closeable {
                 }
 
                 attempt = 0;
-                notifyConnected();
+                // Rejoin tracked rooms before notifying listeners so initial hellos never precede JOIN.
                 rejoinTrackedRooms();
+                notifyConnected();
 
                 InputStream in = s.getInputStream();
                 while (running) {
