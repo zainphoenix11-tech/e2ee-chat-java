@@ -21,6 +21,8 @@ public final class AllTests {
             }, "Expected exception should be caught");
         });
 
+        PhaseJ1Tests.register(runner);
+
         int exitCode = runner.finish();
         if (exitCode != 0) {
             System.exit(exitCode);
