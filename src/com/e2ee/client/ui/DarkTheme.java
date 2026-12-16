@@ -19,8 +19,12 @@ public final class DarkTheme {
     public static final Color TEXT_PRIMARY = new Color(0xE6, 0xE8, 0xEF);
     public static final Color TEXT_MUTED = new Color(0x9A, 0xA2, 0xB2);
     public static final Color ACCENT = new Color(0x4F, 0x8C, 0xFF);
+    public static final Color SUCCESS_BG = new Color(0x16, 0x3D, 0x2B);
+    public static final Color SUCCESS_FG = new Color(0x6E, 0xE7, 0xB7);
     public static final Color WARNING_BG = new Color(0x4A, 0x35, 0x18);
     public static final Color WARNING_FG = new Color(0xFF, 0xD2, 0x7D);
+    public static final Color DANGER_BG = new Color(0x4A, 0x18, 0x1E);
+    public static final Color DANGER_FG = new Color(0xFF, 0xB4, 0xBC);
     public static final Color DANGER = new Color(0xE0, 0x52, 0x60);
 
     public static final Font UI_FONT = new Font(Font.SANS_SERIF, Font.PLAIN, 13);

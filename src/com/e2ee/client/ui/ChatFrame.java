@@ -5,8 +5,11 @@ import com.e2ee.client.ChatClientListener;
 import com.e2ee.client.E2eeSession;
 import com.e2ee.common.Control;
 import com.e2ee.common.Envelope;
+import com.e2ee.crypto.Fingerprint;
+import com.e2ee.crypto.Keybook;
 
 import javax.swing.BorderFactory;
+import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
 import javax.swing.JButton;
 import javax.swing.JFrame;
@@ -16,10 +19,14 @@ import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
+import javax.swing.ListSelectionModel;
 import javax.swing.SwingUtilities;
 import java.awt.BorderLayout;
+import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.io.IOException;
@@ -28,6 +35,7 @@ import java.security.PublicKey;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -57,10 +65,12 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final JTextArea transcriptArea = new JTextArea();
     private final DefaultListModel<String> membersModel = new DefaultListModel<>();
     private final JList<String> membersList = new JList<>(membersModel);
+    private final JButton verifyPeerButton = new JButton("Verify Peer");
     private final JTextField messageField = new JTextField();
     private final JTextField switchRoomField = new JTextField(12);
     private final JButton sendButton = new JButton("Send");
     private final ServerInspectorDialog inspectorDialog;
+    private final KeyChangeBanner keyChangeBanner;
 
     public ChatFrame(ChatClient client, String initialRoom) {
         super("E2EE Chat - " + client.getDisplayName());
@@ -68,11 +78,27 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         this.session = new E2eeSession(client.getDisplayName());
         this.currentRoom = initialRoom;
         this.inspectorDialog = new ServerInspectorDialog(this);
+        this.keyChangeBanner = new KeyChangeBanner(new KeyChangeBanner.Actions() {
+            @Override
+            public void onAcceptNewKey(String peerId) {
+                handleAcceptNewKey(peerId);
+            }
+
+            @Override
+            public void onKeepOldKey(String peerId) {
+                handleKeepOldKey(peerId);
+            }
+
+            @Override
+            public void onVerifyPeer(String peerId) {
+                openVerifyDialog(peerId);
+            }
+        });
 
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
-        setMinimumSize(new Dimension(860, 540));
+        setMinimumSize(new Dimension(900, 580));
         buildUi();
-        updateE2eeBanner();
+        refreshSecurityUi();
         pack();
         setLocationRelativeTo(null);
 
@@ -152,7 +178,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
 
         headerBar.add(leftHeader, BorderLayout.WEST);
         headerBar.add(rightHeader, BorderLayout.EAST);
-        topStack.add(headerBar, BorderLayout.SOUTH);
+        topStack.add(headerBar, BorderLayout.CENTER);
+        topStack.add(keyChangeBanner, BorderLayout.SOUTH);
         root.add(topStack, BorderLayout.NORTH);
 
         // Center: decrypted message transcript.
@@ -165,17 +192,40 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         transcriptArea.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
         root.add(new JScrollPane(transcriptArea), BorderLayout.CENTER);
 
-        // Right: room members list from PRESENCE control frames.
+        // Right: room members list from PRESENCE control frames + Verify Peer action.
         JPanel sidePanel = new JPanel(new BorderLayout(0, 6));
-        sidePanel.setPreferredSize(new Dimension(190, 0));
+        sidePanel.setPreferredSize(new Dimension(220, 0));
         sidePanel.setBackground(DarkTheme.BG_PANEL);
         JLabel membersHeader = new JLabel("Room Members");
         membersHeader.setFont(DarkTheme.UI_FONT_BOLD);
         membersHeader.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
         sidePanel.add(membersHeader, BorderLayout.NORTH);
+
         membersList.setBackground(DarkTheme.BG_SURFACE);
         membersList.setForeground(DarkTheme.TEXT_PRIMARY);
+        membersList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        membersList.setCellRenderer(new MemberCellRenderer());
+        membersList.addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting()) {
+                updateVerifyButtonState();
+            }
+        });
+        membersList.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2) {
+                    String selected = membersList.getSelectedValue();
+                    if (isVerifiablePeer(selected)) {
+                        openVerifyDialog(selected);
+                    }
+                }
+            }
+        });
         sidePanel.add(new JScrollPane(membersList), BorderLayout.CENTER);
+
+        verifyPeerButton.setEnabled(false);
+        verifyPeerButton.addActionListener(e -> onVerifySelectedPeer());
+        sidePanel.add(verifyPeerButton, BorderLayout.SOUTH);
         root.add(sidePanel, BorderLayout.EAST);
 
         // Bottom: message composer.
@@ -206,7 +256,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         session.clearRoomHelloState(oldRoom);
         roomLabel.setText("User: " + client.getDisplayName() + "   |   Room: " + currentRoom);
         membersModel.clear();
-        updateE2eeBanner();
+        refreshSecurityUi();
         appendSystem("Switching from room '" + oldRoom + "' to '" + nextRoom + "'");
         try {
             client.leaveRoom(oldRoom);
@@ -226,9 +276,15 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
         String trimmed = text.trim();
         Map<String, PublicKey> recipients = session.resolveRecipientKeys(currentRoomMembers);
+        List<String> blockedInRoom = session.getBlockedPeersIn(currentRoomMembers);
         if (recipients.isEmpty()) {
-            appendSystem("Cannot send encrypted message: waiting for at least one peer's hello keys in '"
-                    + currentRoom + "'.");
+            if (!blockedInRoom.isEmpty()) {
+                appendSystem("Cannot send encrypted message: peer(s) " + String.join(", ", blockedInRoom)
+                        + " are BLOCKED due to key change. Resolve the security warning first.");
+            } else {
+                appendSystem("Cannot send encrypted message: waiting for at least one peer's hello keys in '"
+                        + currentRoom + "'.");
+            }
             return;
         }
         try {
@@ -236,6 +292,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             client.sendEnvelope(env);
             messageField.setText("");
             appendChat(env.getTs(), client.getDisplayName() + " (you)", trimmed);
+            if (!blockedInRoom.isEmpty()) {
+                appendSystem("Note: excluded blocked peer(s) from encryption: "
+                        + String.join(", ", blockedInRoom));
+            }
         } catch (GeneralSecurityException | IOException ex) {
             appendSystem("Encrypted send failed: " + ex.getMessage());
         }
@@ -250,11 +310,141 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
     }
 
+    private void refreshSecurityUi() {
+        updateE2eeBanner();
+        refreshKeyChangeBanner();
+        updateVerifyButtonState();
+        membersList.repaint();
+    }
+
     private void updateE2eeBanner() {
         int pinnedInRoom = session.resolveRecipientKeys(currentRoomMembers).size();
-        e2eeBanner.setText(
-                "E2EE Active (RSA-2048 OAEP + AES-256-GCM + ECDSA P-256)   |   Pinned room peers: "
-                        + pinnedInRoom);
+        int blockedInRoom = session.getBlockedPeersIn(currentRoomMembers).size();
+        int verifiedInRoom = 0;
+        for (String member : currentRoomMembers) {
+            if (!member.equals(session.getUserId()) && session.isPeerVerified(member)) {
+                verifiedInRoom++;
+            }
+        }
+        StringBuilder sb = new StringBuilder(
+                "E2EE Active (RSA-2048 OAEP + AES-256-GCM + ECDSA P-256)   |   Room peers: ");
+        sb.append(pinnedInRoom).append(" pinned, ").append(verifiedInRoom).append(" verified");
+        if (blockedInRoom > 0) {
+            sb.append(", ").append(blockedInRoom).append(" BLOCKED");
+            e2eeBanner.setForeground(DarkTheme.DANGER_FG);
+        } else if (pinnedInRoom > 0 && verifiedInRoom == pinnedInRoom) {
+            e2eeBanner.setForeground(DarkTheme.SUCCESS_FG);
+        } else {
+            e2eeBanner.setForeground(DarkTheme.ACCENT);
+        }
+        e2eeBanner.setText(sb.toString());
+    }
+
+    private void refreshKeyChangeBanner() {
+        List<KeyChangeBanner.AlertEntry> alerts = new ArrayList<>();
+        for (Keybook.PendingKeyChange pending : session.getKeybook().getPendingKeyChanges().values()) {
+            Fingerprint oldFp = session.getPeerFingerprint(pending.userId());
+            Fingerprint newFp = session.getPendingNewFingerprint(pending.userId());
+            alerts.add(new KeyChangeBanner.AlertEntry(
+                    pending.userId(), pending.displayName(), oldFp, newFp));
+        }
+        keyChangeBanner.setAlerts(alerts);
+        revalidate();
+    }
+
+    private boolean isVerifiablePeer(String peerId) {
+        return peerId != null
+                && !peerId.equals(session.getUserId())
+                && (session.getKeybook().contains(peerId) || session.isPeerBlocked(peerId));
+    }
+
+    private void updateVerifyButtonState() {
+        String selected = membersList.getSelectedValue();
+        if (isVerifiablePeer(selected)) {
+            verifyPeerButton.setEnabled(true);
+            verifyPeerButton.setText("Verify " + selected);
+            return;
+        }
+        String fallback = findFirstVerifiablePeer();
+        verifyPeerButton.setEnabled(fallback != null);
+        verifyPeerButton.setText(fallback != null ? "Verify Peer..." : "Verify Peer");
+    }
+
+    private String findFirstVerifiablePeer() {
+        for (String member : currentRoomMembers) {
+            if (isVerifiablePeer(member)) {
+                return member;
+            }
+        }
+        return null;
+    }
+
+    private void onVerifySelectedPeer() {
+        String target = membersList.getSelectedValue();
+        if (!isVerifiablePeer(target)) {
+            target = findFirstVerifiablePeer();
+        }
+        if (target != null) {
+            openVerifyDialog(target);
+        }
+    }
+
+    private void openVerifyDialog(String peerId) {
+        Keybook.PeerKeys peer = session.getKeybook().getPeer(peerId);
+        if (peer == null && !session.isPeerBlocked(peerId)) {
+            return;
+        }
+        String displayName = peer != null ? peer.displayName() : peerId;
+        Fingerprint currentFp = session.getPeerFingerprint(peerId);
+        Fingerprint pendingNewFp = session.getPendingNewFingerprint(peerId);
+        boolean verified = session.isPeerVerified(peerId);
+        boolean blocked = session.isPeerBlocked(peerId);
+
+        VerifyPeerDialog dialog = new VerifyPeerDialog(
+                this,
+                peerId,
+                displayName,
+                currentFp,
+                pendingNewFp,
+                verified,
+                blocked,
+                new VerifyPeerDialog.Actions() {
+                    @Override
+                    public void onMarkVerified(String id) {
+                        if (session.markPeerVerified(id)) {
+                            appendSystem("Verified safety fingerprint for '" + id + "'.");
+                            refreshSecurityUi();
+                        }
+                    }
+
+                    @Override
+                    public void onAcceptNewKey(String id) {
+                        handleAcceptNewKey(id);
+                    }
+
+                    @Override
+                    public void onKeepOldKey(String id) {
+                        handleKeepOldKey(id);
+                    }
+                });
+        dialog.setVisible(true);
+    }
+
+    private void handleAcceptNewKey(String peerId) {
+        if (session.acceptKeyChange(peerId)) {
+            appendSystem("Accepted new public keys for '" + peerId + "' (verified badge reset).");
+            refreshSecurityUi();
+            if (client.isConnected() && currentRoomMembers.contains(peerId)) {
+                sendHelloForRoom(currentRoom);
+            }
+        }
+    }
+
+    private void handleKeepOldKey(String peerId) {
+        if (session.keepOldKey(peerId)) {
+            appendSystem("Kept old trusted public keys for '" + peerId + "'; peer unblocked.");
+            refreshSecurityUi();
+        }
     }
 
     @Override
@@ -302,7 +492,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                     for (String user : users) {
                         membersModel.addElement(user);
                     }
-                    updateE2eeBanner();
+                    refreshSecurityUi();
                     appendSystem("Presence [" + roomId + "]: " + String.join(", ", users));
                 }
             } else if (Control.OP_ERROR.equals(op)) {
@@ -323,20 +513,24 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             E2eeSession.IncomingResult result = session.processIncoming(envelope);
             if (result instanceof E2eeSession.PeerPinned pinned) {
                 currentRoomMembers.add(pinned.userId());
-                updateE2eeBanner();
+                if (!membersModel.contains(pinned.userId())) {
+                    membersModel.addElement(pinned.userId());
+                }
+                refreshSecurityUi();
                 appendSystem("Pinned E2EE public keys for '" + pinned.userId() + "'");
                 if (pinned.shouldReplyHello()) {
                     sendHelloForRoom(pinned.roomId());
                 }
             } else if (result instanceof E2eeSession.PeerAlreadyPinned existing) {
                 currentRoomMembers.add(existing.userId());
-                updateE2eeBanner();
+                refreshSecurityUi();
                 if (existing.shouldReplyHello()) {
                     sendHelloForRoom(existing.roomId());
                 }
             } else if (result instanceof E2eeSession.KeyChanged changed) {
+                refreshSecurityUi();
                 appendSystem("SECURITY WARNING: '" + changed.event().userId()
-                        + "' announced different public keys! Pinned keys were NOT replaced.");
+                        + "' announced different public keys! Peer is now BLOCKED.");
             } else if (result instanceof E2eeSession.TextMessage msg) {
                 appendChat(msg.ts(), msg.from(), msg.text());
             } else if (result instanceof E2eeSession.Dropped dropped) {
@@ -366,5 +560,46 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         String time = TIME_FMT.format(Instant.now());
         transcriptArea.append("[" + time + "] * " + text + "\n");
         transcriptArea.setCaretPosition(transcriptArea.getDocument().getLength());
+    }
+
+    private final class MemberCellRenderer extends DefaultListCellRenderer {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public Component getListCellRendererComponent(
+                JList<?> list, Object value, int index, boolean isSelected, boolean cellHasFocus) {
+            JLabel label = (JLabel) super.getListCellRendererComponent(
+                    list, value, index, isSelected, cellHasFocus);
+            String userId = String.valueOf(value);
+            if (userId.equals(session.getUserId())) {
+                label.setText(userId + " (you)");
+                if (!isSelected) {
+                    label.setForeground(DarkTheme.TEXT_MUTED);
+                }
+            } else if (session.isPeerBlocked(userId)) {
+                label.setText(userId + " [BLOCKED]");
+                if (!isSelected) {
+                    label.setForeground(DarkTheme.DANGER_FG);
+                }
+            } else if (session.isPeerVerified(userId)) {
+                label.setText(userId + " [Verified]");
+                if (!isSelected) {
+                    label.setForeground(DarkTheme.SUCCESS_FG);
+                }
+            } else if (session.getKeybook().contains(userId)) {
+                label.setText(userId + " [Unverified]");
+                if (!isSelected) {
+                    label.setForeground(DarkTheme.TEXT_PRIMARY);
+                }
+            } else {
+                label.setText(userId + " [Pending]");
+                if (!isSelected) {
+                    label.setForeground(DarkTheme.TEXT_MUTED);
+                }
+            }
+            label.setBorder(BorderFactory.createEmptyBorder(3, 6, 3, 6));
+            return label;
+        }
     }
 }

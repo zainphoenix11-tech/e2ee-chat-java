@@ -2,6 +2,7 @@ package com.e2ee.client;
 
 import com.e2ee.common.Envelope;
 import com.e2ee.crypto.EnvelopeCrypto;
+import com.e2ee.crypto.Fingerprint;
 import com.e2ee.crypto.Keybook;
 import com.e2ee.crypto.ReplayCache;
 import com.e2ee.crypto.Rsa;
@@ -10,8 +11,10 @@ import com.e2ee.crypto.Signing;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.PublicKey;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -108,7 +111,8 @@ public final class E2eeSession {
     }
 
     /**
-     * Resolves pinned RSA public keys for {@code memberIds}, excluding this client.
+     * Resolves pinned, unblocked RSA public keys for {@code memberIds}, excluding this client and
+     * any peer blocked due to an unresolved key change.
      */
     public Map<String, PublicKey> resolveRecipientKeys(Collection<String> memberIds) {
         Map<String, PublicKey> keys = new LinkedHashMap<>();
@@ -116,7 +120,7 @@ public final class E2eeSession {
             return keys;
         }
         for (String memberId : memberIds) {
-            if (memberId == null || memberId.equals(userId)) {
+            if (memberId == null || memberId.equals(userId) || keybook.isBlocked(memberId)) {
                 continue;
             }
             Keybook.PeerKeys peer = keybook.getPeer(memberId);
@@ -125,6 +129,72 @@ public final class E2eeSession {
             }
         }
         return keys;
+    }
+
+    public List<String> getBlockedPeersIn(Collection<String> memberIds) {
+        List<String> blocked = new ArrayList<>();
+        if (memberIds == null) {
+            return blocked;
+        }
+        for (String memberId : memberIds) {
+            if (memberId != null && !memberId.equals(userId) && keybook.isBlocked(memberId)) {
+                blocked.add(memberId);
+            }
+        }
+        return blocked;
+    }
+
+    public boolean isPeerBlocked(String peerId) {
+        return keybook.isBlocked(peerId);
+    }
+
+    public Fingerprint getPeerFingerprint(String peerId) {
+        Keybook.PeerKeys peer = keybook.getPeer(peerId);
+        if (peer == null) {
+            return null;
+        }
+        return Fingerprint.compute(rsaKeyPair, ecdsaKeyPair, peer);
+    }
+
+    public Fingerprint getPendingNewFingerprint(String peerId) {
+        Keybook.PendingKeyChange pending = keybook.getPendingKeyChange(peerId);
+        if (pending == null) {
+            return null;
+        }
+        return Fingerprint.compute(
+                rsaKeyPair.getPublic().getEncoded(),
+                ecdsaKeyPair.getPublic().getEncoded(),
+                pending.newRsaSpki(),
+                pending.newEcdsaSpki());
+    }
+
+    public boolean markPeerVerified(String peerId) {
+        Fingerprint fp = getPeerFingerprint(peerId);
+        if (fp == null) {
+            return false;
+        }
+        return keybook.markVerified(peerId, fp.hex());
+    }
+
+    public boolean isPeerVerified(String peerId) {
+        Fingerprint fp = getPeerFingerprint(peerId);
+        if (fp == null) {
+            return false;
+        }
+        return keybook.isVerified(peerId, fp.hex());
+    }
+
+    public boolean acceptKeyChange(String peerId) {
+        boolean accepted = keybook.acceptKeyChange(peerId);
+        if (accepted && peerId != null) {
+            String suffix = "\0" + peerId;
+            answeredHellos.removeIf(entry -> entry.endsWith(suffix));
+        }
+        return accepted;
+    }
+
+    public boolean keepOldKey(String peerId) {
+        return keybook.keepOldKey(peerId);
     }
 
     public Envelope encryptText(String roomId, String text, Collection<String> memberIds)
@@ -167,9 +237,12 @@ public final class E2eeSession {
             return new Dropped(roomId, from, "unknown-sender");
         }
 
-        // Verify signature FIRST before replay check or decryption.
+        // Verify signature FIRST before checking block state, replay, or decryption.
         if (!Signing.verifyEnvelope(envelope, sender.ecdsaPublicKey())) {
             return new Dropped(roomId, from, "invalid-signature");
+        }
+        if (keybook.isBlocked(from)) {
+            return new Dropped(roomId, from, "peer-blocked");
         }
         if (!replayCache.markSeen(envelope.getSig())) {
             return new Dropped(roomId, from, "replay");
@@ -215,8 +288,10 @@ public final class E2eeSession {
         return switch (result.outcome()) {
             case PINNED_NEW -> new PeerPinned(
                     roomId, from, verified.displayName(), answeredHellos.add(answerKey));
-            case MATCHED_EXISTING -> new PeerAlreadyPinned(
-                    roomId, from, verified.displayName(), answeredHellos.add(answerKey));
+            case MATCHED_EXISTING -> keybook.isBlocked(from)
+                    ? new Dropped(roomId, from, "peer-blocked")
+                    : new PeerAlreadyPinned(
+                            roomId, from, verified.displayName(), answeredHellos.add(answerKey));
             case KEY_CHANGED -> new KeyChanged(roomId, result.keyChangeEvent());
         };
     }

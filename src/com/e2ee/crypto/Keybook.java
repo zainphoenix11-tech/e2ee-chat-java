@@ -4,16 +4,21 @@ import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
- * In-memory trust store of pinned peer public keys (RSA-OAEP + ECDSA P-256).
+ * In-memory trust store of pinned peer public keys (RSA-OAEP + ECDSA P-256), verified
+ * fingerprints, and key-change blocking state.
  *
  * <p>Security invariant: once a peer's keys are pinned, a subsequent {@code hello} with different
- * keys NEVER silently overwrites the pinned keys; instead, a {@link KeyChangeEvent} is recorded for
- * Phase J3 MITM alerting and manual user verification.
+ * keys NEVER silently overwrites the pinned keys; instead, the peer is marked blocked and a
+ * {@link KeyChangeEvent} + {@link PendingKeyChange} are recorded until the user explicitly accepts
+ * the new key or keeps the old key.
  */
 public final class Keybook {
 
@@ -85,6 +90,45 @@ public final class Keybook {
         }
     }
 
+    public record PendingKeyChange(
+            String userId,
+            String displayName,
+            PublicKey newRsaPublicKey,
+            PublicKey newEcdsaPublicKey,
+            byte[] newRsaSpki,
+            byte[] newEcdsaSpki,
+            byte[] expectedRsaSpki,
+            byte[] expectedEcdsaSpki,
+            long timestampMs) {
+
+        public PendingKeyChange {
+            newRsaSpki = newRsaSpki.clone();
+            newEcdsaSpki = newEcdsaSpki.clone();
+            expectedRsaSpki = expectedRsaSpki.clone();
+            expectedEcdsaSpki = expectedEcdsaSpki.clone();
+        }
+
+        @Override
+        public byte[] newRsaSpki() {
+            return newRsaSpki.clone();
+        }
+
+        @Override
+        public byte[] newEcdsaSpki() {
+            return newEcdsaSpki.clone();
+        }
+
+        @Override
+        public byte[] expectedRsaSpki() {
+            return expectedRsaSpki.clone();
+        }
+
+        @Override
+        public byte[] expectedEcdsaSpki() {
+            return expectedEcdsaSpki.clone();
+        }
+    }
+
     public enum HelloOutcome {
         PINNED_NEW,
         MATCHED_EXISTING,
@@ -96,11 +140,14 @@ public final class Keybook {
 
     private final Map<String, PeerKeys> pinnedPeers = new LinkedHashMap<>();
     private final List<KeyChangeEvent> keyChangeEvents = new ArrayList<>();
+    private final Map<String, PendingKeyChange> pendingKeyChanges = new LinkedHashMap<>();
+    private final Set<String> blockedPeers = new LinkedHashSet<>();
+    private final Map<String, String> verifiedFingerprints = new HashMap<>();
 
     /**
      * Records a verified {@code hello} announcement for {@code userId}.
-     * Pins new peers on first sight; keeps existing keys intact and records a {@link KeyChangeEvent}
-     * if a pinned peer announces different keys.
+     * Pins new peers on first sight; keeps existing keys intact, blocks the peer, and records a
+     * {@link KeyChangeEvent} and {@link PendingKeyChange} if a pinned peer announces different keys.
      */
     public synchronized HelloResult recordHello(
             String userId,
@@ -134,15 +181,29 @@ public final class Keybook {
             return new HelloResult(HelloOutcome.MATCHED_EXISTING, existing, null);
         }
 
+        String effectiveName = displayName != null && !displayName.isBlank()
+                ? displayName
+                : existing.displayName();
         KeyChangeEvent event = new KeyChangeEvent(
                 userId,
-                displayName != null && !displayName.isBlank() ? displayName : existing.displayName(),
+                effectiveName,
                 existing.rsaSpki(),
                 existing.ecdsaSpki(),
                 rsaSpki,
                 ecdsaSpki,
                 timestampMs);
         keyChangeEvents.add(event);
+        pendingKeyChanges.put(userId, new PendingKeyChange(
+                userId,
+                effectiveName,
+                rsaPublicKey,
+                ecdsaPublicKey,
+                rsaSpki,
+                ecdsaSpki,
+                existing.rsaSpki(),
+                existing.ecdsaSpki(),
+                timestampMs));
+        blockedPeers.add(userId);
         return new HelloResult(HelloOutcome.KEY_CHANGED, existing, event);
     }
 
@@ -152,6 +213,88 @@ public final class Keybook {
 
     public synchronized boolean contains(String userId) {
         return pinnedPeers.containsKey(userId);
+    }
+
+    public synchronized boolean isBlocked(String userId) {
+        return userId != null && blockedPeers.contains(userId);
+    }
+
+    public synchronized Set<String> getBlockedPeers() {
+        return Set.copyOf(blockedPeers);
+    }
+
+    public synchronized PendingKeyChange getPendingKeyChange(String userId) {
+        return pendingKeyChanges.get(userId);
+    }
+
+    public synchronized Map<String, PendingKeyChange> getPendingKeyChanges() {
+        return Collections.unmodifiableMap(new LinkedHashMap<>(pendingKeyChanges));
+    }
+
+    /**
+     * Replaces the pinned keys for {@code userId} with the pending new keys, clears the block, and
+     * resets any prior verified status because the safety fingerprint has changed.
+     */
+    public synchronized boolean acceptKeyChange(String userId) {
+        PendingKeyChange pending = pendingKeyChanges.remove(userId);
+        if (pending == null) {
+            return false;
+        }
+        pinnedPeers.put(userId, new PeerKeys(
+                userId,
+                pending.displayName(),
+                pending.newRsaPublicKey(),
+                pending.newEcdsaPublicKey(),
+                pending.newRsaSpki(),
+                pending.newEcdsaSpki()));
+        blockedPeers.remove(userId);
+        verifiedFingerprints.remove(userId);
+        return true;
+    }
+
+    /**
+     * Rejects the pending new keys, keeps the originally pinned keys intact, and unblocks {@code userId}.
+     */
+    public synchronized boolean keepOldKey(String userId) {
+        PendingKeyChange removedPending = pendingKeyChanges.remove(userId);
+        boolean removedBlock = blockedPeers.remove(userId);
+        return removedPending != null || removedBlock;
+    }
+
+    /**
+     * Marks a pinned, unblocked peer as verified for the specified fingerprint hex string.
+     */
+    public synchronized boolean markVerified(String userId, String fingerprintHex) {
+        if (userId == null || fingerprintHex == null || fingerprintHex.isBlank()) {
+            return false;
+        }
+        if (!pinnedPeers.containsKey(userId) || blockedPeers.contains(userId)) {
+            return false;
+        }
+        verifiedFingerprints.put(userId, fingerprintHex);
+        return true;
+    }
+
+    public synchronized String getVerifiedFingerprintHex(String userId) {
+        return verifiedFingerprints.get(userId);
+    }
+
+    /**
+     * Returns {@code true} only if {@code userId} is pinned, unblocked, and its stored verified
+     * fingerprint matches {@code currentFingerprintHex}.
+     */
+    public synchronized boolean isVerified(String userId, String currentFingerprintHex) {
+        if (userId == null || currentFingerprintHex == null || currentFingerprintHex.isBlank()) {
+            return false;
+        }
+        if (!pinnedPeers.containsKey(userId) || blockedPeers.contains(userId)) {
+            return false;
+        }
+        return currentFingerprintHex.equals(verifiedFingerprints.get(userId));
+    }
+
+    public synchronized void clearVerification(String userId) {
+        verifiedFingerprints.remove(userId);
     }
 
     public synchronized Map<String, PeerKeys> snapshotPeers() {
