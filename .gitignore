@@ -1,0 +1,4 @@
+out/
+server-data/
+*.class
+*.log
