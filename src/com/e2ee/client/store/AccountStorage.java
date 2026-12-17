@@ -60,7 +60,29 @@ public final class AccountStorage {
             List<Keybook.PeerKeys> pinnedPeers,
             Map<String, String> verifiedFingerprints,
             List<byte[]> replaySignatures,
-            Map<String, List<StoredMessage>> roomHistories) {
+            Map<String, List<StoredMessage>> roomHistories,
+            List<ContactStore.Contact> contacts) {
+
+        public UnlockedAccount(
+                String username,
+                SecretKey vaultKey,
+                KeyPair rsaKeyPair,
+                KeyPair ecdsaKeyPair,
+                List<Keybook.PeerKeys> pinnedPeers,
+                Map<String, String> verifiedFingerprints,
+                List<byte[]> replaySignatures,
+                Map<String, List<StoredMessage>> roomHistories) {
+            this(
+                    username,
+                    vaultKey,
+                    rsaKeyPair,
+                    ecdsaKeyPair,
+                    pinnedPeers,
+                    verifiedFingerprints,
+                    replaySignatures,
+                    roomHistories,
+                    List.of());
+        }
     }
 
     private final String username;
@@ -117,6 +139,7 @@ public final class AccountStorage {
         savePinnedPeers(vaultKey, List.of());
         saveVerifiedFingerprints(vaultKey, Map.of());
         saveReplayCache(vaultKey, List.of());
+        saveContacts(vaultKey, List.of());
 
         return new UnlockedAccount(
                 username,
@@ -126,7 +149,8 @@ public final class AccountStorage {
                 List.of(),
                 Map.of(),
                 List.of(),
-                Map.of());
+                Map.of(),
+                List.of());
     }
 
     public synchronized UnlockedAccount unlock(char[] password)
@@ -149,6 +173,7 @@ public final class AccountStorage {
         Map<String, String> verified = loadVerifiedFingerprints(vaultKey);
         List<byte[]> replay = loadReplayCache(vaultKey);
         Map<String, List<StoredMessage>> histories = loadAllHistories(vaultKey);
+        List<ContactStore.Contact> contacts = ContactStore.loadEncrypted(accountDir, vaultKey);
 
         return new UnlockedAccount(
                 username,
@@ -158,7 +183,8 @@ public final class AccountStorage {
                 pinned,
                 verified,
                 replay,
-                histories);
+                histories,
+                contacts);
     }
 
     public synchronized void saveIdentity(SecretKey vaultKey, KeyPair rsa, KeyPair ecdsa)
@@ -339,6 +365,23 @@ public final class AccountStorage {
             }
         }
         return out;
+    }
+
+    public synchronized void saveContacts(SecretKey vaultKey, Collection<ContactStore.Contact> contacts)
+            throws IOException, GeneralSecurityException {
+        ContactStore.saveEncrypted(accountDir, vaultKey, contacts);
+    }
+
+    public synchronized List<ContactStore.Contact> loadContacts(SecretKey vaultKey)
+            throws IOException, GeneralSecurityException {
+        return ContactStore.loadEncrypted(accountDir, vaultKey);
+    }
+
+    public synchronized void deleteRoomHistory(String roomId) throws IOException {
+        if (roomId == null || roomId.isBlank()) {
+            return;
+        }
+        Files.deleteIfExists(historyFileForRoom(roomId));
     }
 
     public synchronized void saveRoomHistory(

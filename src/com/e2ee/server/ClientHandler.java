@@ -171,6 +171,15 @@ public final class ClientHandler implements Runnable {
             String roomId = control.get("roomId");
             if (server.isAuthRequired()) {
                 this.displayName = authenticatedUsername;
+                if (roomId != null && roomId.startsWith("dm:")) {
+                    String[] participants = Envelope.parseDmRoomId(roomId);
+                    if (participants == null
+                            || (!participants[0].equals(authenticatedUsername)
+                                    && !participants[1].equals(authenticatedUsername))) {
+                        sendRawFrame(Control.error("invalid-room", roomId).toPayload());
+                        return;
+                    }
+                }
             } else {
                 String name = control.get("name");
                 if (Envelope.isValidIdentifier(name)) {

@@ -1,5 +1,6 @@
 package com.e2ee.crypto;
 
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.util.ArrayList;
@@ -8,6 +9,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -53,16 +55,66 @@ public final class Keybook {
         }
     }
 
+    public enum KeyChangeReason {
+        KEY_CHANGED,
+        DIRECTORY_MISMATCH
+    }
+
+    public record DirectoryKeys(byte[] rsaSpki, byte[] ecdsaSpki) {
+        public DirectoryKeys {
+            rsaSpki = rsaSpki.clone();
+            ecdsaSpki = ecdsaSpki.clone();
+        }
+
+        @Override
+        public byte[] rsaSpki() {
+            return rsaSpki.clone();
+        }
+
+        @Override
+        public byte[] ecdsaSpki() {
+            return ecdsaSpki.clone();
+        }
+
+        public boolean matchesKeys(byte[] otherRsaSpki, byte[] otherEcdsaSpki) {
+            return otherRsaSpki != null
+                    && otherEcdsaSpki != null
+                    && MessageDigest.isEqual(this.rsaSpki, otherRsaSpki)
+                    && MessageDigest.isEqual(this.ecdsaSpki, otherEcdsaSpki);
+        }
+    }
+
     public record KeyChangeEvent(
             String userId,
             String displayName,
+            KeyChangeReason reason,
             byte[] expectedRsaSpki,
             byte[] expectedEcdsaSpki,
             byte[] receivedRsaSpki,
             byte[] receivedEcdsaSpki,
             long timestampMs) {
 
+        public KeyChangeEvent(
+                String userId,
+                String displayName,
+                byte[] expectedRsaSpki,
+                byte[] expectedEcdsaSpki,
+                byte[] receivedRsaSpki,
+                byte[] receivedEcdsaSpki,
+                long timestampMs) {
+            this(
+                    userId,
+                    displayName,
+                    KeyChangeReason.KEY_CHANGED,
+                    expectedRsaSpki,
+                    expectedEcdsaSpki,
+                    receivedRsaSpki,
+                    receivedEcdsaSpki,
+                    timestampMs);
+        }
+
         public KeyChangeEvent {
+            reason = reason == null ? KeyChangeReason.KEY_CHANGED : reason;
             expectedRsaSpki = expectedRsaSpki.clone();
             expectedEcdsaSpki = expectedEcdsaSpki.clone();
             receivedRsaSpki = receivedRsaSpki.clone();
@@ -93,6 +145,7 @@ public final class Keybook {
     public record PendingKeyChange(
             String userId,
             String displayName,
+            KeyChangeReason reason,
             PublicKey newRsaPublicKey,
             PublicKey newEcdsaPublicKey,
             byte[] newRsaSpki,
@@ -101,7 +154,31 @@ public final class Keybook {
             byte[] expectedEcdsaSpki,
             long timestampMs) {
 
+        public PendingKeyChange(
+                String userId,
+                String displayName,
+                PublicKey newRsaPublicKey,
+                PublicKey newEcdsaPublicKey,
+                byte[] newRsaSpki,
+                byte[] newEcdsaSpki,
+                byte[] expectedRsaSpki,
+                byte[] expectedEcdsaSpki,
+                long timestampMs) {
+            this(
+                    userId,
+                    displayName,
+                    KeyChangeReason.KEY_CHANGED,
+                    newRsaPublicKey,
+                    newEcdsaPublicKey,
+                    newRsaSpki,
+                    newEcdsaSpki,
+                    expectedRsaSpki,
+                    expectedEcdsaSpki,
+                    timestampMs);
+        }
+
         public PendingKeyChange {
+            reason = reason == null ? KeyChangeReason.KEY_CHANGED : reason;
             newRsaSpki = newRsaSpki.clone();
             newEcdsaSpki = newEcdsaSpki.clone();
             expectedRsaSpki = expectedRsaSpki.clone();
@@ -139,10 +216,38 @@ public final class Keybook {
     }
 
     private final Map<String, PeerKeys> pinnedPeers = new LinkedHashMap<>();
+    private final Map<String, DirectoryKeys> directoryKeysByPeer = new HashMap<>();
     private final List<KeyChangeEvent> keyChangeEvents = new ArrayList<>();
     private final Map<String, PendingKeyChange> pendingKeyChanges = new LinkedHashMap<>();
     private final Set<String> blockedPeers = new LinkedHashSet<>();
     private final Map<String, String> verifiedFingerprints = new HashMap<>();
+
+    /**
+     * Records server-directory keys for a contact purely for mismatch detection; these keys are
+     * NOT pinned or trusted until a matching signed {@code hello} arrives from the peer.
+     */
+    public synchronized void setDirectoryKeys(String userId, byte[] rsaSpki, byte[] ecdsaSpki) {
+        if (userId == null || userId.isBlank() || rsaSpki == null || ecdsaSpki == null) {
+            return;
+        }
+        directoryKeysByPeer.put(
+                userId.trim().toLowerCase(Locale.ROOT),
+                new DirectoryKeys(rsaSpki, ecdsaSpki));
+    }
+
+    public synchronized void removeDirectoryKeys(String userId) {
+        if (userId == null) {
+            return;
+        }
+        directoryKeysByPeer.remove(userId.trim().toLowerCase(Locale.ROOT));
+    }
+
+    public synchronized DirectoryKeys getDirectoryKeys(String userId) {
+        if (userId == null) {
+            return null;
+        }
+        return directoryKeysByPeer.get(userId.trim().toLowerCase(Locale.ROOT));
+    }
 
     /**
      * Records a verified {@code hello} announcement for {@code userId}.
@@ -166,6 +271,34 @@ public final class Keybook {
 
         PeerKeys existing = pinnedPeers.get(userId);
         if (existing == null) {
+            DirectoryKeys directoryKeys = directoryKeysByPeer.get(userId.trim().toLowerCase(Locale.ROOT));
+            if (directoryKeys != null && !directoryKeys.matchesKeys(rsaSpki, ecdsaSpki)) {
+                String effectiveName = displayName != null && !displayName.isBlank() ? displayName : userId;
+                KeyChangeEvent event = new KeyChangeEvent(
+                        userId,
+                        effectiveName,
+                        KeyChangeReason.DIRECTORY_MISMATCH,
+                        directoryKeys.rsaSpki(),
+                        directoryKeys.ecdsaSpki(),
+                        rsaSpki,
+                        ecdsaSpki,
+                        timestampMs);
+                keyChangeEvents.add(event);
+                pendingKeyChanges.put(userId, new PendingKeyChange(
+                        userId,
+                        effectiveName,
+                        KeyChangeReason.DIRECTORY_MISMATCH,
+                        rsaPublicKey,
+                        ecdsaPublicKey,
+                        rsaSpki,
+                        ecdsaSpki,
+                        directoryKeys.rsaSpki(),
+                        directoryKeys.ecdsaSpki(),
+                        timestampMs));
+                blockedPeers.add(userId);
+                return new HelloResult(HelloOutcome.KEY_CHANGED, null, event);
+            }
+
             PeerKeys created = new PeerKeys(
                     userId,
                     displayName != null && !displayName.isBlank() ? displayName : userId,
@@ -187,6 +320,7 @@ public final class Keybook {
         KeyChangeEvent event = new KeyChangeEvent(
                 userId,
                 effectiveName,
+                KeyChangeReason.KEY_CHANGED,
                 existing.rsaSpki(),
                 existing.ecdsaSpki(),
                 rsaSpki,
@@ -196,6 +330,7 @@ public final class Keybook {
         pendingKeyChanges.put(userId, new PendingKeyChange(
                 userId,
                 effectiveName,
+                KeyChangeReason.KEY_CHANGED,
                 rsaPublicKey,
                 ecdsaPublicKey,
                 rsaSpki,
@@ -253,11 +388,27 @@ public final class Keybook {
     }
 
     /**
-     * Rejects the pending new keys, keeps the originally pinned keys intact, and unblocks {@code userId}.
+     * Rejects the pending new keys, keeps the originally trusted keys intact (pinning the expected
+     * directory keys if an unpinned directory mismatch occurred), and unblocks {@code userId}.
      */
     public synchronized boolean keepOldKey(String userId) {
         PendingKeyChange removedPending = pendingKeyChanges.remove(userId);
         boolean removedBlock = blockedPeers.remove(userId);
+        if (!pinnedPeers.containsKey(userId) && removedPending != null) {
+            try {
+                PublicKey expectedRsa = Rsa.decodePublicKey(removedPending.expectedRsaSpki());
+                PublicKey expectedEcdsa = Signing.decodePublicKey(removedPending.expectedEcdsaSpki());
+                pinnedPeers.put(userId, new PeerKeys(
+                        userId,
+                        removedPending.displayName(),
+                        expectedRsa,
+                        expectedEcdsa,
+                        removedPending.expectedRsaSpki(),
+                        removedPending.expectedEcdsaSpki()));
+            } catch (GeneralSecurityException ignored) {
+                // If expected directory bytes fail decoding, peer remains unpinned.
+            }
+        }
         return removedPending != null || removedBlock;
     }
 

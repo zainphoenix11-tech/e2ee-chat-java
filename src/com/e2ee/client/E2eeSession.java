@@ -1,6 +1,7 @@
 package com.e2ee.client;
 
 import com.e2ee.client.store.AccountStorage;
+import com.e2ee.client.store.ContactStore;
 import com.e2ee.common.Envelope;
 import com.e2ee.crypto.EnvelopeCrypto;
 import com.e2ee.crypto.Fingerprint;
@@ -13,6 +14,7 @@ import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.PublicKey;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -67,6 +69,16 @@ public final class E2eeSession {
         this(account.username(), account.username(), account.rsaKeyPair(), account.ecdsaKeyPair());
         keybook.restoreState(account.pinnedPeers(), account.verifiedFingerprints());
         replayCache.restoreSignatures(account.replaySignatures());
+        if (account.contacts() != null) {
+            for (ContactStore.Contact contact : account.contacts()) {
+                try {
+                    setContactDirectoryKeys(
+                            contact.username(), contact.rsaPublicKeyB64(), contact.ecdsaPublicKeyB64());
+                } catch (IllegalArgumentException ignored) {
+                    // Skip malformed contact key entry during restore.
+                }
+            }
+        }
     }
 
     public E2eeSession(String userId, String displayName, KeyPair rsaKeyPair, KeyPair ecdsaKeyPair) {
@@ -155,12 +167,34 @@ public final class E2eeSession {
         return keybook.isBlocked(peerId);
     }
 
+    public void setContactDirectoryKeys(
+            String username, String rsaPublicKeyB64, String ecdsaPublicKeyB64) {
+        if (username == null || rsaPublicKeyB64 == null || ecdsaPublicKeyB64 == null) {
+            return;
+        }
+        byte[] rsaSpki = Base64.getDecoder().decode(rsaPublicKeyB64);
+        byte[] ecdsaSpki = Base64.getDecoder().decode(ecdsaPublicKeyB64);
+        keybook.setDirectoryKeys(username, rsaSpki, ecdsaSpki);
+    }
+
+    public void removeContactDirectoryKeys(String username) {
+        keybook.removeDirectoryKeys(username);
+    }
+
     public Fingerprint getPeerFingerprint(String peerId) {
         Keybook.PeerKeys peer = keybook.getPeer(peerId);
-        if (peer == null) {
-            return null;
+        if (peer != null) {
+            return Fingerprint.compute(rsaKeyPair, ecdsaKeyPair, peer);
         }
-        return Fingerprint.compute(rsaKeyPair, ecdsaKeyPair, peer);
+        Keybook.PendingKeyChange pending = keybook.getPendingKeyChange(peerId);
+        if (pending != null) {
+            return Fingerprint.compute(
+                    rsaKeyPair.getPublic().getEncoded(),
+                    ecdsaKeyPair.getPublic().getEncoded(),
+                    pending.expectedRsaSpki(),
+                    pending.expectedEcdsaSpki());
+        }
+        return null;
     }
 
     public Fingerprint getPendingNewFingerprint(String peerId) {
@@ -225,6 +259,13 @@ public final class E2eeSession {
         answeredHellos.removeIf(key -> key.startsWith(prefix));
     }
 
+    public void clearPeerHelloState(String roomId, String peerId) {
+        if (roomId == null || peerId == null) {
+            return;
+        }
+        answeredHellos.remove(roomId + "\0" + peerId);
+    }
+
     /**
      * Verifies, checks replay protection, updates {@link Keybook}, and decrypts incoming envelopes.
      */
@@ -241,7 +282,7 @@ public final class E2eeSession {
 
         Keybook.PeerKeys sender = keybook.getPeer(from);
         if (sender == null) {
-            return new Dropped(roomId, from, "unknown-sender");
+            return new Dropped(roomId, from, keybook.isBlocked(from) ? "peer-blocked" : "unknown-sender");
         }
 
         // Verify signature FIRST before checking block state, replay, or decryption.

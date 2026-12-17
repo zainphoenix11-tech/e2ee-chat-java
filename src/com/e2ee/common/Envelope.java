@@ -289,6 +289,65 @@ public final class Envelope {
         return roomId.length() <= limit;
     }
 
+    public static String getDmRoomId(String userA, String userB) {
+        if (userA == null || userB == null) {
+            throw new IllegalArgumentException("Usernames must not be null");
+        }
+        String a = userA.trim().toLowerCase(java.util.Locale.ROOT);
+        String b = userB.trim().toLowerCase(java.util.Locale.ROOT);
+        if (a.isEmpty() || b.isEmpty()) {
+            throw new IllegalArgumentException("Usernames must not be blank");
+        }
+        return a.compareTo(b) < 0 ? "dm:" + a + ":" + b : "dm:" + b + ":" + a;
+    }
+
+    public static String[] parseDmRoomId(String roomId) {
+        if (roomId == null || !roomId.startsWith("dm:")) {
+            return null;
+        }
+        String[] parts = roomId.split(":", -1);
+        if (parts.length != 3) {
+            return null;
+        }
+        String userA = parts[1];
+        String userB = parts[2];
+        if (!isCanonicalUsername(userA) || !isCanonicalUsername(userB) || userA.compareTo(userB) >= 0) {
+            return null;
+        }
+        return new String[] { userA, userB };
+    }
+
+    public static String getDmPeerFromRoomId(String roomId, String myUsername) {
+        if (myUsername == null) {
+            return null;
+        }
+        String[] participants = parseDmRoomId(roomId);
+        if (participants == null) {
+            return null;
+        }
+        String me = myUsername.trim().toLowerCase(java.util.Locale.ROOT);
+        if (participants[0].equals(me)) {
+            return participants[1];
+        }
+        if (participants[1].equals(me)) {
+            return participants[0];
+        }
+        return null;
+    }
+
+    private static boolean isCanonicalUsername(String u) {
+        if (u == null || u.length() < 3 || u.length() > 32) {
+            return false;
+        }
+        for (int i = 0; i < u.length(); i++) {
+            char c = u.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static void writeBytes(DataOutputStream out, byte[] bytes) throws IOException {
         out.writeInt(bytes.length);
         if (bytes.length > 0) {

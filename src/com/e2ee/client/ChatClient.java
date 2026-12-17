@@ -10,9 +10,15 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.Collections;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * TCP client managing a single reader/reconnect thread, thread-safe frame writes,
@@ -24,6 +30,7 @@ public final class ChatClient implements Closeable {
         1_000L, 2_000L, 4_000L, 8_000L, 15_000L
     };
     private static final int CONNECT_TIMEOUT_MS = 5_000;
+    private static final long LOOKUP_TIMEOUT_MS = 10_000L;
 
     private final String host;
     private final int port;
@@ -31,6 +38,8 @@ public final class ChatClient implements Closeable {
     private final long[] reconnectBackoffMs;
     private final CopyOnWriteArrayList<ChatClientListener> listeners = new CopyOnWriteArrayList<>();
     private final Set<String> joinedRooms = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<String, CompletableFuture<AuthClient.DirectoryKeys>> pendingLookups =
+            new ConcurrentHashMap<>();
     private final Object writeLock = new Object();
 
     private volatile String authToken;
@@ -146,6 +155,40 @@ public final class ChatClient implements Closeable {
         joinedRooms.remove(roomId);
         if (connected) {
             sendControl(Control.leave(roomId));
+        }
+    }
+
+    public Set<String> getJoinedRooms() {
+        return Collections.unmodifiableSet(Set.copyOf(joinedRooms));
+    }
+
+    /**
+     * Queries the server's key directory over the active authenticated socket so it does not open
+     * a second socket that would replace the active session.
+     */
+    public AuthClient.DirectoryKeys lookupKeys(String targetUsername) throws IOException {
+        if (!connected) {
+            throw new IOException("Unable to reach server (not connected).");
+        }
+        String reqId = UUID.randomUUID().toString();
+        CompletableFuture<AuthClient.DirectoryKeys> future = new CompletableFuture<>();
+        pendingLookups.put(reqId, future);
+        try {
+            sendControl(Control.lookupKeys(reqId, targetUsername));
+            return future.get(LOOKUP_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            throw new IOException("Directory lookup timed out.");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Directory lookup interrupted.");
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof IOException io) {
+                throw io;
+            }
+            throw new IOException(cause != null ? cause.getMessage() : "Directory lookup failed.", cause);
+        } finally {
+            pendingLookups.remove(reqId, future);
         }
     }
 
@@ -292,7 +335,26 @@ public final class ChatClient implements Closeable {
         if (kind == FrameIO.FRAME_CONTROL) {
             try {
                 Control control = Control.fromPayload(payload);
-                if (Control.OP_ERROR.equals(control.getOp())
+                String op = control.getOp();
+                String reqId = control.get("reqId");
+                if (reqId != null && !reqId.isBlank()) {
+                    CompletableFuture<AuthClient.DirectoryKeys> lookup = pendingLookups.remove(reqId);
+                    if (lookup != null) {
+                        if (Control.OP_LOOKUP_KEYS_OK.equals(op)) {
+                            lookup.complete(new AuthClient.DirectoryKeys(
+                                    control.get("username"),
+                                    control.get("rsaPublicKey"),
+                                    control.get("ecdsaPublicKey")));
+                            return;
+                        }
+                        if (Control.OP_AUTH_ERR.equals(op)) {
+                            lookup.completeExceptionally(new AuthClient.AuthException(
+                                    control.get("reason"), control.get("message")));
+                            return;
+                        }
+                    }
+                }
+                if (Control.OP_ERROR.equals(op)
                         && "replaced".equals(control.get("reason"))) {
                     autoReconnect = false;
                     running = false;
@@ -327,6 +389,20 @@ public final class ChatClient implements Closeable {
                 } catch (IOException ignored) {
                     // Best-effort close.
                 }
+            }
+        }
+        failPendingLookups("Disconnected from server.");
+    }
+
+    private void failPendingLookups(String message) {
+        if (pendingLookups.isEmpty()) {
+            return;
+        }
+        IOException err = new IOException(message);
+        for (String key : pendingLookups.keySet()) {
+            CompletableFuture<AuthClient.DirectoryKeys> f = pendingLookups.remove(key);
+            if (f != null) {
+                f.completeExceptionally(err);
             }
         }
     }

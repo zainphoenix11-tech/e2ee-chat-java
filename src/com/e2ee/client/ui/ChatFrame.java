@@ -1,9 +1,11 @@
 package com.e2ee.client.ui;
 
+import com.e2ee.client.AuthClient;
 import com.e2ee.client.ChatClient;
 import com.e2ee.client.ChatClientListener;
 import com.e2ee.client.E2eeSession;
 import com.e2ee.client.store.AccountStorage;
+import com.e2ee.client.store.ContactStore;
 import com.e2ee.common.Control;
 import com.e2ee.common.Envelope;
 import com.e2ee.crypto.Fingerprint;
@@ -17,6 +19,7 @@ import javax.swing.JButton;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JList;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
@@ -47,11 +50,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * End-to-End Encrypted chat window (Phase J2).
+ * End-to-End Encrypted chat window (Phases J2-J5).
  *
- * <p>Generates RSA-2048 OAEP + ECDSA P-256 identity keys on startup, exchanges signed {@code hello}
- * envelopes on room join, pins peer keys in {@link com.e2ee.crypto.Keybook}, and encrypts every
- * message per-recipient with AES-256-GCM + RSA-OAEP + ECDSA P-256.
+ * <p>Manages encrypted contacts ({@link ContactStore}), auto-joined {@code dm:<a>:<b>} direct chats,
+ * group rooms, per-peer {@link Keybook} trust &amp; key-change blocking across all rooms,
+ * unread counts, restored encrypted history, and offline direct-chat guards.
  */
 public final class ChatFrame extends JFrame implements ChatClientListener {
 
@@ -63,7 +66,11 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final E2eeSession session;
     private final AccountStorage accountStorage;
     private final SecretKey vaultKey;
+    private final ContactStore contactStore;
     private final Map<String, List<AccountStorage.StoredMessage>> roomHistories = new LinkedHashMap<>();
+    private final Map<String, List<String>> presenceByRoom = new LinkedHashMap<>();
+    private final Map<String, Integer> unreadByRoom = new LinkedHashMap<>();
+    private final Set<String> joinedGroupRooms = new LinkedHashSet<>();
     private final ExecutorService persistExecutor;
     private final Set<String> currentRoomMembers = new LinkedHashSet<>();
     private volatile String currentRoom;
@@ -71,15 +78,16 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final JLabel e2eeBanner = new JLabel();
     private final JLabel statusLabel = new JLabel("Connecting...");
     private final JLabel roomLabel = new JLabel();
+    private final JLabel offlineBanner = new JLabel();
     private final JTextArea transcriptArea = new JTextArea();
     private final DefaultListModel<String> membersModel = new DefaultListModel<>();
     private final JList<String> membersList = new JList<>(membersModel);
     private final JButton verifyPeerButton = new JButton("Verify Peer");
     private final JTextField messageField = new JTextField();
-    private final JTextField switchRoomField = new JTextField(12);
     private final JButton sendButton = new JButton("Send");
     private final ServerInspectorDialog inspectorDialog;
     private final KeyChangeBanner keyChangeBanner;
+    private final SidebarPanel sidebarPanel;
 
     public ChatFrame(ChatClient client, String initialRoom) {
         this(client, initialRoom, null, null);
@@ -97,6 +105,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         this.session = unlocked != null
                 ? new E2eeSession(unlocked)
                 : new E2eeSession(client.getDisplayName());
+        this.contactStore = unlocked != null
+                ? new ContactStore(session.getUserId(), unlocked.contacts())
+                : new ContactStore(session.getUserId());
         if (unlocked != null) {
             for (Map.Entry<String, List<AccountStorage.StoredMessage>> entry
                     : unlocked.roomHistories().entrySet()) {
@@ -110,7 +121,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                     return t;
                 })
                 : null;
-        this.currentRoom = initialRoom;
+        this.currentRoom = initialRoom == null ? "" : initialRoom.trim();
+        if (!this.currentRoom.isEmpty() && !this.currentRoom.startsWith("dm:")) {
+            this.joinedGroupRooms.add(this.currentRoom);
+        }
         this.inspectorDialog = new ServerInspectorDialog(this);
         this.keyChangeBanner = new KeyChangeBanner(new KeyChangeBanner.Actions() {
             @Override
@@ -128,12 +142,43 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 openVerifyDialog(peerId);
             }
         });
+        this.sidebarPanel = new SidebarPanel(new SidebarPanel.Actions() {
+            @Override
+            public void onSelectRoom(String roomId) {
+                selectRoom(roomId);
+            }
+
+            @Override
+            public void onAddContact() {
+                handleAddContact();
+            }
+
+            @Override
+            public void onVerifyPeer(String username) {
+                openVerifyDialog(username);
+            }
+
+            @Override
+            public void onRemoveContact(String username) {
+                handleRemoveContact(username);
+            }
+
+            @Override
+            public void onJoinGroupRoom(String roomId) {
+                handleJoinGroupRoom(roomId);
+            }
+
+            @Override
+            public void onLeaveGroupRoom(String roomId) {
+                handleLeaveGroupRoom(roomId);
+            }
+        }, accountStorage != null);
 
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
-        setMinimumSize(new Dimension(900, 580));
+        setMinimumSize(new Dimension(1080, 620));
         buildUi();
-        renderHistoryForRoom(initialRoom);
-        refreshSecurityUi();
+        renderHistoryForRoom(this.currentRoom);
+        refreshAllUi();
         pack();
         setLocationRelativeTo(null);
 
@@ -145,12 +190,26 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         });
 
         client.addListener(this);
-        try {
-            client.joinRoom(initialRoom);
-        } catch (IOException ignored) {
-            // Will auto-join once connected.
-        }
+        joinInitialRooms();
         client.connect();
+    }
+
+    private void joinInitialRooms() {
+        if (!currentRoom.isEmpty()) {
+            try {
+                client.joinRoom(currentRoom);
+            } catch (IOException ignored) {
+                // Will auto-join once connected.
+            }
+        }
+        for (ContactStore.Contact contact : contactStore.listContacts()) {
+            String dmRoom = ContactStore.getDmRoomId(session.getUserId(), contact.username());
+            try {
+                client.joinRoom(dmRoom);
+            } catch (IOException ignored) {
+                // Will auto-join once connected.
+            }
+        }
     }
 
     private void buildUi() {
@@ -158,7 +217,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         root.setBackground(DarkTheme.BG_PANEL);
         root.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
 
-        // Top section: E2EE security status + connection/room header.
+        // Top section: E2EE security status + connection/room header + key change banner.
         JPanel topStack = new JPanel(new BorderLayout(0, 6));
         topStack.setBackground(DarkTheme.BG_PANEL);
 
@@ -177,7 +236,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
                 BorderFactory.createEmptyBorder(6, 10, 6, 10)));
 
-        roomLabel.setText("User: " + client.getDisplayName() + "   |   Room: " + currentRoom);
+        updateRoomHeaderLabel();
         roomLabel.setFont(DarkTheme.UI_FONT_BOLD);
         statusLabel.setForeground(DarkTheme.TEXT_MUTED);
 
@@ -188,9 +247,6 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
 
         JPanel rightHeader = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         rightHeader.setBackground(DarkTheme.BG_SURFACE);
-        switchRoomField.setText(currentRoom);
-        JButton joinRoomBtn = new JButton("Switch Room");
-        joinRoomBtn.addActionListener(e -> onSwitchRoom());
         JButton inspectorBtn = new JButton("What Server Sees");
         inspectorBtn.addActionListener(e -> {
             inspectorDialog.setVisible(true);
@@ -202,14 +258,15 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             shutdownClientAndVault(accountStorage != null);
             dispose();
             if (accountStorage != null) {
-                new LoginFrame(client.getHost(), String.valueOf(client.getPort()), currentRoom).setVisible(true);
+                String fallbackRoom = currentRoom.startsWith("dm:") || currentRoom.isEmpty()
+                        ? "general"
+                        : currentRoom;
+                new LoginFrame(client.getHost(), String.valueOf(client.getPort()), fallbackRoom)
+                        .setVisible(true);
             } else {
                 new ConnectFrame().setVisible(true);
             }
         });
-        rightHeader.add(new JLabel("Room:"));
-        rightHeader.add(switchRoomField);
-        rightHeader.add(joinRoomBtn);
         rightHeader.add(inspectorBtn);
         rightHeader.add(disconnectBtn);
 
@@ -219,7 +276,23 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         topStack.add(keyChangeBanner, BorderLayout.SOUTH);
         root.add(topStack, BorderLayout.NORTH);
 
-        // Center: decrypted message transcript.
+        // Left: Contacts and Group Rooms sidebar.
+        root.add(sidebarPanel, BorderLayout.WEST);
+
+        // Center: offline DM warning banner + decrypted message transcript.
+        JPanel centerPanel = new JPanel(new BorderLayout(0, 6));
+        centerPanel.setBackground(DarkTheme.BG_PANEL);
+
+        offlineBanner.setOpaque(true);
+        offlineBanner.setBackground(DarkTheme.WARNING_BG);
+        offlineBanner.setForeground(DarkTheme.WARNING_FG);
+        offlineBanner.setFont(DarkTheme.UI_FONT_BOLD);
+        offlineBanner.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(DarkTheme.WARNING_FG, 1),
+                BorderFactory.createEmptyBorder(7, 10, 7, 10)));
+        offlineBanner.setVisible(false);
+        centerPanel.add(offlineBanner, BorderLayout.NORTH);
+
         transcriptArea.setEditable(false);
         transcriptArea.setLineWrap(true);
         transcriptArea.setWrapStyleWord(true);
@@ -227,11 +300,12 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         transcriptArea.setForeground(DarkTheme.TEXT_PRIMARY);
         transcriptArea.setFont(DarkTheme.MONO_FONT);
         transcriptArea.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
-        root.add(new JScrollPane(transcriptArea), BorderLayout.CENTER);
+        centerPanel.add(new JScrollPane(transcriptArea), BorderLayout.CENTER);
+        root.add(centerPanel, BorderLayout.CENTER);
 
         // Right: room members list from PRESENCE control frames + Verify Peer action.
         JPanel sidePanel = new JPanel(new BorderLayout(0, 6));
-        sidePanel.setPreferredSize(new Dimension(220, 0));
+        sidePanel.setPreferredSize(new Dimension(210, 0));
         sidePanel.setBackground(DarkTheme.BG_PANEL);
         JLabel membersHeader = new JLabel("Room Members");
         membersHeader.setFont(DarkTheme.UI_FONT_BOLD);
@@ -282,33 +356,199 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         setContentPane(root);
     }
 
-    private void onSwitchRoom() {
-        String nextRoom = switchRoomField.getText().trim();
-        if (!Envelope.isValidRoomId(nextRoom) || nextRoom.equals(currentRoom)) {
+    private void updateRoomHeaderLabel() {
+        if (currentRoom == null || currentRoom.isEmpty()) {
+            roomLabel.setText("User: " + client.getDisplayName() + "   |   No room selected");
             return;
         }
-        String oldRoom = currentRoom;
-        currentRoom = nextRoom;
-        currentRoomMembers.clear();
-        session.clearRoomHelloState(oldRoom);
-        roomLabel.setText("User: " + client.getDisplayName() + "   |   Room: " + currentRoom);
-        membersModel.clear();
-        transcriptArea.setText("");
-        renderHistoryForRoom(nextRoom);
-        refreshSecurityUi();
-        appendSystem("Switching from room '" + oldRoom + "' to '" + nextRoom + "'");
-        try {
-            client.leaveRoom(oldRoom);
-            client.joinRoom(nextRoom);
-            if (client.isConnected()) {
-                sendHelloForRoom(nextRoom);
+        String dmPeer = ContactStore.getDmPeerFromRoomId(currentRoom, session.getUserId());
+        if (dmPeer != null) {
+            roomLabel.setText("User: " + client.getDisplayName() + "   |   Direct chat: " + dmPeer);
+        } else {
+            roomLabel.setText("User: " + client.getDisplayName() + "   |   Room: " + currentRoom);
+        }
+    }
+
+    private void selectRoom(String roomId) {
+        String target = roomId == null ? "" : roomId.trim();
+        currentRoom = target;
+        if (!target.isEmpty()) {
+            unreadByRoom.remove(target);
+            if (!target.startsWith("dm:") && !joinedGroupRooms.contains(target)) {
+                joinedGroupRooms.add(target);
+                try {
+                    client.joinRoom(target);
+                    if (client.isConnected()) {
+                        sendHelloForRoom(target);
+                    }
+                } catch (IOException ex) {
+                    appendSystem("Failed to join room '" + target + "': " + ex.getMessage());
+                }
             }
-        } catch (IOException ex) {
-            appendSystem("Failed to switch room: " + ex.getMessage());
+        }
+
+        currentRoomMembers.clear();
+        membersModel.clear();
+        if (!target.isEmpty()) {
+            List<String> present = presenceByRoom.getOrDefault(target, List.of());
+            currentRoomMembers.addAll(present);
+            for (String user : present) {
+                membersModel.addElement(user);
+            }
+        }
+
+        updateRoomHeaderLabel();
+        transcriptArea.setText("");
+        if (target.isEmpty()) {
+            appendSystem("Select a contact on the left or join a group room to start chatting.");
+        } else {
+            renderHistoryForRoom(target);
+        }
+        refreshAllUi();
+    }
+
+    private void handleAddContact() {
+        if (accountStorage == null) {
+            return;
+        }
+        AuthClient.DirectoryKeys keys = AddContactDialog.prompt(
+                this, client, session.getUserId(), contactStore);
+        if (keys == null) {
+            return;
+        }
+        try {
+            ContactStore.Contact added = contactStore.addContact(
+                    keys.username(),
+                    keys.rsaPublicKeyB64(),
+                    keys.ecdsaPublicKeyB64(),
+                    System.currentTimeMillis());
+            persistContacts();
+            session.setContactDirectoryKeys(
+                    added.username(), added.rsaPublicKeyB64(), added.ecdsaPublicKeyB64());
+
+            String dmRoom = ContactStore.getDmRoomId(session.getUserId(), added.username());
+            try {
+                client.joinRoom(dmRoom);
+                if (client.isConnected()) {
+                    sendHelloForRoom(dmRoom);
+                }
+            } catch (IOException ex) {
+                appendSystem("Failed to join direct chat '" + dmRoom + "': " + ex.getMessage());
+            }
+            selectRoom(dmRoom);
+        } catch (IllegalArgumentException | IllegalStateException | GeneralSecurityException ex) {
+            JOptionPane.showMessageDialog(
+                    this, ex.getMessage(), "Add Contact Failed", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void handleRemoveContact(String username) {
+        if (accountStorage == null || username == null) {
+            return;
+        }
+        int confirm = JOptionPane.showConfirmDialog(
+                this,
+                "Remove '" + username + "' from contacts and delete local direct-chat history?",
+                "Remove Contact",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE);
+        if (confirm != JOptionPane.YES_OPTION) {
+            return;
+        }
+        String canonical = ContactStore.canonicalize(username);
+        if (!contactStore.removeContact(canonical)) {
+            return;
+        }
+        persistContacts();
+        session.removeContactDirectoryKeys(canonical);
+
+        String dmRoom = ContactStore.getDmRoomId(session.getUserId(), canonical);
+        try {
+            client.leaveRoom(dmRoom);
+        } catch (IOException ignored) {
+            // Best-effort leave.
+        }
+        session.clearRoomHelloState(dmRoom);
+        roomHistories.remove(dmRoom);
+        presenceByRoom.remove(dmRoom);
+        unreadByRoom.remove(dmRoom);
+        if (persistExecutor != null) {
+            persistExecutor.execute(() -> {
+                try {
+                    accountStorage.deleteRoomHistory(dmRoom);
+                } catch (IOException ignored) {
+                    // Best-effort history delete.
+                }
+            });
+        }
+
+        if (dmRoom.equals(currentRoom)) {
+            String fallback = !joinedGroupRooms.isEmpty()
+                    ? joinedGroupRooms.iterator().next()
+                    : (!contactStore.listContacts().isEmpty()
+                            ? ContactStore.getDmRoomId(
+                                    session.getUserId(), contactStore.listContacts().get(0).username())
+                            : "");
+            selectRoom(fallback);
+        } else {
+            refreshAllUi();
+        }
+    }
+
+    private void handleJoinGroupRoom(String roomId) {
+        if (!Envelope.isValidRoomId(roomId) || roomId.startsWith("dm:")) {
+            return;
+        }
+        boolean alreadyJoined = joinedGroupRooms.contains(roomId);
+        joinedGroupRooms.add(roomId);
+        if (!alreadyJoined) {
+            try {
+                client.joinRoom(roomId);
+                if (client.isConnected()) {
+                    sendHelloForRoom(roomId);
+                }
+            } catch (IOException ex) {
+                appendSystem("Failed to join room '" + roomId + "': " + ex.getMessage());
+            }
+        }
+        selectRoom(roomId);
+    }
+
+    private void handleLeaveGroupRoom(String roomId) {
+        if (roomId == null || !joinedGroupRooms.remove(roomId)) {
+            return;
+        }
+        try {
+            client.leaveRoom(roomId);
+        } catch (IOException ignored) {
+            // Best-effort leave.
+        }
+        session.clearRoomHelloState(roomId);
+        presenceByRoom.remove(roomId);
+        unreadByRoom.remove(roomId);
+
+        if (roomId.equals(currentRoom)) {
+            String fallback = !joinedGroupRooms.isEmpty()
+                    ? joinedGroupRooms.iterator().next()
+                    : (!contactStore.listContacts().isEmpty()
+                            ? ContactStore.getDmRoomId(
+                                    session.getUserId(), contactStore.listContacts().get(0).username())
+                            : "");
+            selectRoom(fallback);
+        } else {
+            refreshAllUi();
         }
     }
 
     private void onSend() {
+        if (currentRoom == null || currentRoom.isEmpty()) {
+            return;
+        }
+        String dmPeer = ContactStore.getDmPeerFromRoomId(currentRoom, session.getUserId());
+        if (dmPeer != null && !isDmPeerOnline(currentRoom, dmPeer)) {
+            appendSystem("Cannot send: " + dmPeer + " is offline.");
+            return;
+        }
         String text = messageField.getText();
         if (text == null || text.isBlank()) {
             return;
@@ -331,7 +571,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             client.sendEnvelope(env);
             messageField.setText("");
             appendChat(env.getTs(), client.getDisplayName() + " (you)", trimmed);
-            persistMessage(currentRoom, new AccountStorage.StoredMessage(
+            recordAndPersistMessage(currentRoom, new AccountStorage.StoredMessage(
                     session.getUserId(), trimmed, env.getTs(), true, env.getExpiresAt()));
             if (!blockedInRoom.isEmpty()) {
                 appendSystem("Note: excluded blocked peer(s) from encryption: "
@@ -343,12 +583,87 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void sendHelloForRoom(String roomId) {
+        if (roomId == null || roomId.isEmpty()) {
+            return;
+        }
         try {
             Envelope hello = session.createHello(roomId);
             client.sendEnvelope(hello);
         } catch (GeneralSecurityException | IOException ex) {
             appendSystem("Failed to send hello in '" + roomId + "': " + ex.getMessage());
         }
+    }
+
+    private boolean isDmPeerOnline(String dmRoomId, String dmPeer) {
+        if (!client.isConnected() || dmRoomId == null || dmPeer == null) {
+            return false;
+        }
+        List<String> users = presenceByRoom.get(dmRoomId);
+        return users != null && users.contains(dmPeer);
+    }
+
+    private void refreshAllUi() {
+        refreshSecurityUi();
+        refreshOfflineBannerAndComposer();
+        refreshSidebar();
+    }
+
+    private void refreshOfflineBannerAndComposer() {
+        if (currentRoom == null || currentRoom.isEmpty()) {
+            offlineBanner.setVisible(false);
+            messageField.setEnabled(false);
+            sendButton.setEnabled(false);
+            return;
+        }
+        String dmPeer = ContactStore.getDmPeerFromRoomId(currentRoom, session.getUserId());
+        if (dmPeer != null) {
+            boolean online = isDmPeerOnline(currentRoom, dmPeer);
+            if (!online) {
+                offlineBanner.setText(dmPeer
+                        + " is offline. Messages can only be delivered when both of you are online.");
+                offlineBanner.setVisible(true);
+                messageField.setEnabled(false);
+                sendButton.setEnabled(false);
+                revalidate();
+                return;
+            }
+        }
+        offlineBanner.setVisible(false);
+        boolean canSend = client.isConnected();
+        messageField.setEnabled(canSend);
+        sendButton.setEnabled(canSend);
+        revalidate();
+    }
+
+    private void refreshSidebar() {
+        List<SidebarPanel.ContactEntry> contactEntries = new ArrayList<>();
+        for (ContactStore.Contact contact : contactStore.listContacts()) {
+            String peer = contact.username();
+            String dmRoom = ContactStore.getDmRoomId(session.getUserId(), peer);
+            boolean online = isDmPeerOnline(dmRoom, peer);
+            int unread = unreadByRoom.getOrDefault(dmRoom, 0);
+            boolean pinned = session.getKeybook().contains(peer);
+            boolean verified = session.isPeerVerified(peer);
+            boolean blocked = session.isPeerBlocked(peer);
+            contactEntries.add(new SidebarPanel.ContactEntry(
+                    peer, dmRoom, online, unread, pinned, verified, blocked));
+        }
+
+        Set<String> allGroups = new LinkedHashSet<>(joinedGroupRooms);
+        for (String roomId : roomHistories.keySet()) {
+            if (!roomId.startsWith("dm:")) {
+                allGroups.add(roomId);
+            }
+        }
+        List<SidebarPanel.GroupRoomEntry> groupEntries = new ArrayList<>();
+        for (String roomId : allGroups) {
+            groupEntries.add(new SidebarPanel.GroupRoomEntry(
+                    roomId,
+                    unreadByRoom.getOrDefault(roomId, 0),
+                    joinedGroupRooms.contains(roomId)));
+        }
+
+        sidebarPanel.updateState(contactEntries, groupEntries, currentRoom);
     }
 
     private void refreshSecurityUi() {
@@ -455,7 +770,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                         if (session.markPeerVerified(id)) {
                             appendSystem("Verified safety fingerprint for '" + id + "'.");
                             persistTrustState();
-                            refreshSecurityUi();
+                            refreshAllUi();
                         }
                     }
 
@@ -476,9 +791,13 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         if (session.acceptKeyChange(peerId)) {
             appendSystem("Accepted new public keys for '" + peerId + "' (verified badge reset).");
             persistTrustState();
-            refreshSecurityUi();
-            if (client.isConnected() && currentRoomMembers.contains(peerId)) {
-                sendHelloForRoom(currentRoom);
+            refreshAllUi();
+            if (client.isConnected()) {
+                for (Map.Entry<String, List<String>> entry : presenceByRoom.entrySet()) {
+                    if (entry.getValue().contains(peerId)) {
+                        sendHelloForRoom(entry.getKey());
+                    }
+                }
             }
         }
     }
@@ -487,7 +806,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         if (session.keepOldKey(peerId)) {
             appendSystem("Kept old trusted public keys for '" + peerId + "'; peer unblocked.");
             persistTrustState();
-            refreshSecurityUi();
+            refreshAllUi();
         }
     }
 
@@ -496,10 +815,12 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         SwingUtilities.invokeLater(() -> {
             statusLabel.setText("Connected");
             statusLabel.setForeground(DarkTheme.ACCENT);
-            sendButton.setEnabled(true);
             appendSystem("Connected to " + client.getHost() + ":" + client.getPort()
-                    + " (generated RSA-2048 & ECDSA P-256 keys)");
-            sendHelloForRoom(currentRoom);
+                    + " (loaded RSA-2048 & ECDSA P-256 keys)");
+            for (String roomId : client.getJoinedRooms()) {
+                sendHelloForRoom(roomId);
+            }
+            refreshAllUi();
         });
     }
 
@@ -508,8 +829,11 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         SwingUtilities.invokeLater(() -> {
             statusLabel.setText("Disconnected");
             statusLabel.setForeground(DarkTheme.DANGER);
-            sendButton.setEnabled(false);
+            presenceByRoom.clear();
+            currentRoomMembers.clear();
+            membersModel.clear();
             appendSystem("Disconnected: " + reason);
+            refreshAllUi();
         });
     }
 
@@ -528,25 +852,44 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             String op = control.getOp();
             if (Control.OP_PRESENCE.equals(op)) {
                 String roomId = control.get("roomId");
+                if (roomId == null) {
+                    return;
+                }
+                List<String> prevUsers = presenceByRoom.getOrDefault(roomId, List.of());
+                List<String> users = control.getPresenceUsers();
+                presenceByRoom.put(roomId, List.copyOf(users));
+
+                for (String prev : prevUsers) {
+                    if (!users.contains(prev)) {
+                        session.clearPeerHelloState(roomId, prev);
+                    }
+                }
+                if (prevUsers.contains(session.getUserId())) {
+                    boolean newPeerArrived = users.stream()
+                            .anyMatch(u -> !u.equals(session.getUserId()) && !prevUsers.contains(u));
+                    if (newPeerArrived) {
+                        sendHelloForRoom(roomId);
+                    }
+                }
+
                 if (currentRoom.equals(roomId)) {
-                    List<String> users = control.getPresenceUsers();
                     currentRoomMembers.clear();
                     currentRoomMembers.addAll(users);
                     membersModel.clear();
                     for (String user : users) {
                         membersModel.addElement(user);
                     }
-                    refreshSecurityUi();
                     appendSystem("Presence [" + roomId + "]: " + String.join(", ", users));
                 }
+                refreshAllUi();
             } else if (Control.OP_ERROR.equals(op)) {
                 String reason = control.get("reason");
                 String roomId = control.get("roomId");
                 if ("replaced".equals(reason)) {
-                    sendButton.setEnabled(false);
                     statusLabel.setText("Replaced by new login");
                     statusLabel.setForeground(DarkTheme.DANGER);
                     appendSystem("SESSION REPLACED: Another connection logged into this account.");
+                    refreshOfflineBannerAndComposer();
                 } else {
                     appendSystem("Server error (" + reason + (roomId != null ? " in " + roomId : "") + ")");
                 }
@@ -558,42 +901,51 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     public void onEnvelope(Envelope envelope, byte[] rawPayload) {
         SwingUtilities.invokeLater(() -> {
             inspectorDialog.recordFrame("IN ", envelope, rawPayload.length);
-            if (!currentRoom.equals(envelope.getRoomId())) {
-                return;
-            }
             E2eeSession.IncomingResult result = session.processIncoming(envelope);
             if (result instanceof E2eeSession.PeerPinned pinned) {
-                currentRoomMembers.add(pinned.userId());
-                if (!membersModel.contains(pinned.userId())) {
-                    membersModel.addElement(pinned.userId());
+                if (currentRoom.equals(pinned.roomId())) {
+                    currentRoomMembers.add(pinned.userId());
+                    if (!membersModel.contains(pinned.userId())) {
+                        membersModel.addElement(pinned.userId());
+                    }
+                    appendSystem("Pinned E2EE public keys for '" + pinned.userId() + "'");
                 }
                 persistTrustState();
                 persistReplayCache();
-                refreshSecurityUi();
-                appendSystem("Pinned E2EE public keys for '" + pinned.userId() + "'");
+                refreshAllUi();
                 if (pinned.shouldReplyHello()) {
                     sendHelloForRoom(pinned.roomId());
                 }
             } else if (result instanceof E2eeSession.PeerAlreadyPinned existing) {
-                currentRoomMembers.add(existing.userId());
+                if (currentRoom.equals(existing.roomId())) {
+                    currentRoomMembers.add(existing.userId());
+                }
                 persistReplayCache();
-                refreshSecurityUi();
+                refreshAllUi();
                 if (existing.shouldReplyHello()) {
                     sendHelloForRoom(existing.roomId());
                 }
             } else if (result instanceof E2eeSession.KeyChanged changed) {
                 persistReplayCache();
-                refreshSecurityUi();
+                refreshAllUi();
                 appendSystem("SECURITY WARNING: '" + changed.event().userId()
-                        + "' announced different public keys! Peer is now BLOCKED.");
+                        + "' in '" + changed.roomId()
+                        + "' announced keys that do not match trusted/directory keys! Peer is now BLOCKED.");
             } else if (result instanceof E2eeSession.TextMessage msg) {
-                appendChat(msg.ts(), msg.from(), msg.text());
-                persistMessage(msg.roomId(), new AccountStorage.StoredMessage(
+                recordAndPersistMessage(msg.roomId(), new AccountStorage.StoredMessage(
                         msg.from(), msg.text(), msg.ts(), false, msg.expiresAt()));
+                if (currentRoom.equals(msg.roomId())) {
+                    appendChat(msg.ts(), msg.from(), msg.text());
+                } else {
+                    unreadByRoom.merge(msg.roomId(), 1, Integer::sum);
+                    refreshSidebar();
+                }
                 persistReplayCache();
             } else if (result instanceof E2eeSession.Dropped dropped) {
-                appendSystem("Dropped " + envelope.getType() + " from '" + dropped.from()
-                        + "' (" + dropped.reason() + ")");
+                if (currentRoom.equals(dropped.roomId())) {
+                    appendSystem("Dropped " + envelope.getType() + " from '" + dropped.from()
+                            + "' (" + dropped.reason() + ")");
+                }
             }
         });
     }
@@ -621,6 +973,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void renderHistoryForRoom(String roomId) {
+        if (roomId == null || roomId.isEmpty()) {
+            return;
+        }
         List<AccountStorage.StoredMessage> history = roomHistories.get(roomId);
         if (history == null || history.isEmpty()) {
             return;
@@ -632,8 +987,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
     }
 
-    private void persistMessage(String roomId, AccountStorage.StoredMessage msg) {
-        if (accountStorage == null || vaultKey == null || msg.expiresAt() != 0L) {
+    private void recordAndPersistMessage(String roomId, AccountStorage.StoredMessage msg) {
+        if (msg.expiresAt() != 0L) {
             return;
         }
         List<AccountStorage.StoredMessage> list =
@@ -642,10 +997,27 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         if (list.size() > AccountStorage.MAX_HISTORY_PER_ROOM) {
             list.remove(0);
         }
+        if (accountStorage == null || vaultKey == null) {
+            return;
+        }
         List<AccountStorage.StoredMessage> snapshot = List.copyOf(list);
         persistExecutor.execute(() -> {
             try {
                 accountStorage.saveRoomHistory(vaultKey, roomId, snapshot);
+            } catch (IOException | GeneralSecurityException ignored) {
+                // Best-effort vault persistence.
+            }
+        });
+    }
+
+    private void persistContacts() {
+        if (accountStorage == null || vaultKey == null) {
+            return;
+        }
+        List<ContactStore.Contact> snapshot = contactStore.listContacts();
+        persistExecutor.execute(() -> {
+            try {
+                accountStorage.saveContacts(vaultKey, snapshot);
             } catch (IOException | GeneralSecurityException ignored) {
                 // Best-effort vault persistence.
             }
@@ -735,3 +1107,4 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
     }
 }
+
