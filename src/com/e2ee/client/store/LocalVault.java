@@ -18,6 +18,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.stream.Stream;
 
 /**
  * Low-level AES-256-GCM encrypted record storage with atomic writes and AAD record-name binding.
@@ -28,7 +31,38 @@ import java.security.SecureRandom;
 public final class LocalVault {
 
     private static final int FILE_MAGIC = 0x45325631; // "E2V1"
+    private static final int DURESS_MAGIC = 0x45324431; // "E2D1"
     private static final SecureRandom RANDOM = new SecureRandom();
+
+    /**
+     * Salted PBKDF2-HMAC-SHA256 hash record for local duress detection.
+     * Only the salt, iteration count, and derived hash are stored (never the duress password).
+     */
+    public record DuressRecord(int iterations, byte[] salt, byte[] hash) {
+        public DuressRecord {
+            if (iterations <= 0) {
+                throw new IllegalArgumentException("Iterations must be positive");
+            }
+            if (salt == null || salt.length != AuthCrypto.DURESS_SALT_BYTES) {
+                throw new IllegalArgumentException("Invalid duress salt length");
+            }
+            if (hash == null || hash.length != AuthCrypto.DURESS_HASH_BYTES) {
+                throw new IllegalArgumentException("Invalid duress hash length");
+            }
+            salt = salt.clone();
+            hash = hash.clone();
+        }
+
+        @Override
+        public byte[] salt() {
+            return salt.clone();
+        }
+
+        @Override
+        public byte[] hash() {
+            return hash.clone();
+        }
+    }
 
     public static final class WrongVaultPasswordException extends IOException {
         private static final long serialVersionUID = 1L;
@@ -118,6 +152,80 @@ public final class LocalVault {
             return cipher.doFinal(ct);
         } catch (AEADBadTagException e) {
             throw new WrongVaultPasswordException("Incorrect local vault password or tampered data");
+        }
+    }
+
+    public static void writeDuressRecord(Path file, DuressRecord record) throws IOException {
+        if (record == null) {
+            throw new IllegalArgumentException("DuressRecord must not be null");
+        }
+        Path parent = file.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        byte[] salt = record.salt();
+        byte[] hash = record.hash();
+        Path tmp = Files.createTempFile(parent != null ? parent : Path.of("."), "dur-", ".tmp");
+        try {
+            try (DataOutputStream out = new DataOutputStream(
+                    new BufferedOutputStream(Files.newOutputStream(tmp)))) {
+                out.writeInt(DURESS_MAGIC);
+                out.writeInt(record.iterations());
+                out.writeInt(salt.length);
+                out.write(salt);
+                out.writeInt(hash.length);
+                out.write(hash);
+                out.flush();
+            }
+            moveReplacing(tmp, file);
+        } finally {
+            Arrays.fill(salt, (byte) 0);
+            Arrays.fill(hash, (byte) 0);
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    public static DuressRecord readDuressRecord(Path file) {
+        if (file == null || !Files.exists(file)) {
+            return null;
+        }
+        try (DataInputStream in = new DataInputStream(
+                new BufferedInputStream(Files.newInputStream(file)))) {
+            int magic = in.readInt();
+            if (magic != DURESS_MAGIC) {
+                return null;
+            }
+            int iterations = in.readInt();
+            int saltLen = in.readInt();
+            if (saltLen != AuthCrypto.DURESS_SALT_BYTES) {
+                return null;
+            }
+            byte[] salt = in.readNBytes(saltLen);
+            int hashLen = in.readInt();
+            if (hashLen != AuthCrypto.DURESS_HASH_BYTES) {
+                return null;
+            }
+            byte[] hash = in.readNBytes(hashLen);
+            if (salt.length != saltLen || hash.length != hashLen) {
+                return null;
+            }
+            return new DuressRecord(iterations, salt, hash);
+        } catch (IOException | IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Panic wipe helper that deletes an account directory and all nested files/subdirectories.
+     */
+    public static void deleteDirectoryRecursively(Path dir) throws IOException {
+        if (dir == null || !Files.exists(dir)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(dir)) {
+            for (Path path : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(path);
+            }
         }
     }
 

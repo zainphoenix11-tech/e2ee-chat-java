@@ -27,6 +27,7 @@ public final class AllTests {
         PhaseJ4Tests.register(runner);
         PhaseJ5Tests.register(runner);
         PhaseJ6Tests.register(runner);
+        PhaseJ7Tests.register(runner);
 
         int exitCode = runner.finish();
         if (exitCode != 0) {

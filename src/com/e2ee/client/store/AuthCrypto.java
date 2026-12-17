@@ -6,6 +6,7 @@ import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
@@ -31,10 +32,19 @@ public final class AuthCrypto {
     public static final int PBKDF2_ITERATIONS = 310_000;
     public static final int KEY_BITS = 256;
     public static final int VAULT_SALT_BYTES = 16;
+    public static final int DURESS_SALT_BYTES = 16;
+    public static final int DURESS_HASH_BYTES = 32;
+    public static final int MIN_DURESS_PASSWORD_LENGTH = 6;
     public static final String LOGIN_SECRET_SALT_PREFIX = "e2ee-auth:";
     public static final String VAULT_DOMAIN_LABEL = "vault";
 
+    // Fixed dummy salt so login always performs the second PBKDF2 derivation even when
+    // no duress password is configured locally, preventing login timing side-channels.
+    private static final byte[] DUMMY_DURESS_SALT = new byte[DURESS_SALT_BYTES];
     private static final SecureRandom RANDOM = new SecureRandom();
+
+    public record LoginPasswordCheck(String loginSecret, boolean duressMatch) {
+    }
 
     private AuthCrypto() {
     }
@@ -89,8 +99,80 @@ public final class AuthCrypto {
         }
     }
 
+    public static byte[] createDuressSalt() {
+        byte[] salt = new byte[DURESS_SALT_BYTES];
+        RANDOM.nextBytes(salt);
+        return salt;
+    }
+
+    public static byte[] deriveDuressHash(char[] password, byte[] salt, int iterations) {
+        if (password == null || password.length == 0) {
+            throw new IllegalArgumentException("Password must not be empty");
+        }
+        if (salt == null || salt.length != DURESS_SALT_BYTES) {
+            throw new IllegalArgumentException("Duress salt must be " + DURESS_SALT_BYTES + " bytes");
+        }
+        if (iterations <= 0) {
+            throw new IllegalArgumentException("Iterations must be positive");
+        }
+        return pbkdf2(password, salt, iterations);
+    }
+
+    public static LocalVault.DuressRecord createDuressRecord(char[] duressPassword) {
+        if (duressPassword == null || duressPassword.length < MIN_DURESS_PASSWORD_LENGTH) {
+            throw new IllegalArgumentException(
+                    "Duress password must be at least " + MIN_DURESS_PASSWORD_LENGTH + " characters");
+        }
+        byte[] salt = createDuressSalt();
+        byte[] hash = deriveDuressHash(duressPassword, salt, PBKDF2_ITERATIONS);
+        try {
+            return new LocalVault.DuressRecord(PBKDF2_ITERATIONS, salt, hash);
+        } finally {
+            Arrays.fill(salt, (byte) 0);
+            Arrays.fill(hash, (byte) 0);
+        }
+    }
+
+    /**
+     * Checks {@code password} against {@code record} in constant time. Always executes PBKDF2
+     * (even when {@code record} is {@code null}) so duress vs. normal logins take uniform time.
+     */
+    public static boolean verifyDuressPassword(char[] password, LocalVault.DuressRecord record) {
+        if (password == null || password.length == 0) {
+            return false;
+        }
+        if (record == null) {
+            byte[] dummy = pbkdf2(password, DUMMY_DURESS_SALT, PBKDF2_ITERATIONS);
+            Arrays.fill(dummy, (byte) 0);
+            return false;
+        }
+        byte[] candidate = deriveDuressHash(password, record.salt(), record.iterations());
+        byte[] expected = record.hash();
+        try {
+            return MessageDigest.isEqual(candidate, expected);
+        } finally {
+            Arrays.fill(candidate, (byte) 0);
+            Arrays.fill(expected, (byte) 0);
+        }
+    }
+
+    /**
+     * Always executes BOTH PBKDF2 derivations (server {@code loginSecret} and local duress check)
+     * before returning, so an observer cannot distinguish normal vs. duress attempts by timing.
+     */
+    public static LoginPasswordCheck evaluateLoginPasswords(
+            char[] password, String canonicalUsername, LocalVault.DuressRecord duressRecord) {
+        String loginSecret = deriveLoginSecret(password, canonicalUsername);
+        boolean duressMatch = verifyDuressPassword(password, duressRecord);
+        return new LoginPasswordCheck(loginSecret, duressMatch);
+    }
+
     private static byte[] pbkdf2(char[] password, byte[] salt) {
-        PBEKeySpec spec = new PBEKeySpec(password, salt, PBKDF2_ITERATIONS, KEY_BITS);
+        return pbkdf2(password, salt, PBKDF2_ITERATIONS);
+    }
+
+    private static byte[] pbkdf2(char[] password, byte[] salt, int iterations) {
+        PBEKeySpec spec = new PBEKeySpec(password, salt, iterations, KEY_BITS);
         try {
             SecretKeyFactory skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
             return skf.generateSecret(spec).getEncoded();

@@ -4,6 +4,7 @@ import com.e2ee.client.AuthClient;
 import com.e2ee.client.ChatClient;
 import com.e2ee.client.store.AccountStorage;
 import com.e2ee.client.store.AuthCrypto;
+import com.e2ee.client.store.DecoyData;
 import com.e2ee.client.store.LocalVault;
 import com.e2ee.common.Envelope;
 import com.e2ee.crypto.Rsa;
@@ -187,6 +188,7 @@ public final class LoginFrame extends JFrame {
             private AuthClient.LoginResult loginResult;
             private AccountStorage storage;
             private AccountStorage.UnlockedAccount unlocked;
+            private DecoyData.DecoySession decoySession;
             private boolean needsNewDevice;
             private boolean serverKeysDiffer;
             private Exception failure;
@@ -194,9 +196,19 @@ public final class LoginFrame extends JFrame {
             @Override
             protected Void doInBackground() {
                 try {
-                    String loginSecret = AuthCrypto.deriveLoginSecret(password, canonical);
-                    loginResult = AuthClient.login(host, port, canonical, loginSecret);
                     storage = new AccountStorage(canonical);
+                    LocalVault.DuressRecord duressRecord = storage.loadDuressRecord();
+
+                    // Always run BOTH PBKDF2 derivations before touching network or disk.
+                    AuthCrypto.LoginPasswordCheck pwCheck =
+                            AuthCrypto.evaluateLoginPasswords(password, canonical, duressRecord);
+                    if (pwCheck.duressMatch()) {
+                        storage.wipeAccountDirectory();
+                        decoySession = DecoyData.create(canonical);
+                        return null;
+                    }
+
+                    loginResult = AuthClient.login(host, port, canonical, pwCheck.loginSecret());
 
                     if (!storage.exists()) {
                         needsNewDevice = true;
@@ -230,6 +242,13 @@ public final class LoginFrame extends JFrame {
                 if (failure != null) {
                     zero(password);
                     showError(failure.getMessage());
+                    return;
+                }
+
+                if (decoySession != null) {
+                    zero(password);
+                    new ChatFrame(decoySession).setVisible(true);
+                    dispose();
                     return;
                 }
 

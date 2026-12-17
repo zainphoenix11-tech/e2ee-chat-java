@@ -47,9 +47,22 @@ public final class AccountStorage {
     private static final String FILE_PINNED_PEERS = "pinned-peers.dat";
     private static final String FILE_VERIFIED = "verified-fingerprints.dat";
     private static final String FILE_REPLAY = "replay-cache.dat";
+    private static final String FILE_RECEIVED_SHARES = "received-shares.dat";
+    private static final String FILE_DURESS = "duress.dat";
     private static final String DIR_HISTORY = "history";
 
     public record StoredMessage(String from, String text, long ts, boolean own, long expiresAt) {
+    }
+
+    public record ReceivedShare(
+            String id,
+            String vaultId,
+            int shareIndex,
+            int threshold,
+            int total,
+            String from,
+            String share,
+            long receivedAtMs) {
     }
 
     public record UnlockedAccount(
@@ -61,7 +74,8 @@ public final class AccountStorage {
             Map<String, String> verifiedFingerprints,
             List<byte[]> replaySignatures,
             Map<String, List<StoredMessage>> roomHistories,
-            List<ContactStore.Contact> contacts) {
+            List<ContactStore.Contact> contacts,
+            List<ReceivedShare> receivedShares) {
 
         public UnlockedAccount(
                 String username,
@@ -81,6 +95,30 @@ public final class AccountStorage {
                     verifiedFingerprints,
                     replaySignatures,
                     roomHistories,
+                    List.of(),
+                    List.of());
+        }
+
+        public UnlockedAccount(
+                String username,
+                SecretKey vaultKey,
+                KeyPair rsaKeyPair,
+                KeyPair ecdsaKeyPair,
+                List<Keybook.PeerKeys> pinnedPeers,
+                Map<String, String> verifiedFingerprints,
+                List<byte[]> replaySignatures,
+                Map<String, List<StoredMessage>> roomHistories,
+                List<ContactStore.Contact> contacts) {
+            this(
+                    username,
+                    vaultKey,
+                    rsaKeyPair,
+                    ecdsaKeyPair,
+                    pinnedPeers,
+                    verifiedFingerprints,
+                    replaySignatures,
+                    roomHistories,
+                    contacts,
                     List.of());
         }
     }
@@ -140,6 +178,7 @@ public final class AccountStorage {
         saveVerifiedFingerprints(vaultKey, Map.of());
         saveReplayCache(vaultKey, List.of());
         saveContacts(vaultKey, List.of());
+        saveReceivedShares(vaultKey, List.of());
 
         return new UnlockedAccount(
                 username,
@@ -150,6 +189,7 @@ public final class AccountStorage {
                 Map.of(),
                 List.of(),
                 Map.of(),
+                List.of(),
                 List.of());
     }
 
@@ -174,6 +214,7 @@ public final class AccountStorage {
         List<byte[]> replay = loadReplayCache(vaultKey);
         Map<String, List<StoredMessage>> histories = loadAllHistories(vaultKey);
         List<ContactStore.Contact> contacts = ContactStore.loadEncrypted(accountDir, vaultKey);
+        List<ReceivedShare> receivedShares = loadReceivedShares(vaultKey);
 
         return new UnlockedAccount(
                 username,
@@ -184,7 +225,8 @@ public final class AccountStorage {
                 verified,
                 replay,
                 histories,
-                contacts);
+                contacts,
+                receivedShares);
     }
 
     public synchronized void saveIdentity(SecretKey vaultKey, KeyPair rsa, KeyPair ecdsa)
@@ -375,6 +417,116 @@ public final class AccountStorage {
     public synchronized List<ContactStore.Contact> loadContacts(SecretKey vaultKey)
             throws IOException, GeneralSecurityException {
         return ContactStore.loadEncrypted(accountDir, vaultKey);
+    }
+
+    public synchronized boolean verifyVaultPassword(char[] password)
+            throws IOException, GeneralSecurityException {
+        if (password == null || password.length == 0 || !exists()) {
+            return false;
+        }
+        byte[] salt = Files.readAllBytes(accountDir.resolve(FILE_SALT));
+        SecretKey candidateKey = AuthCrypto.deriveVaultKey(password, salt);
+        try {
+            byte[] checkBytes = LocalVault.readEncryptedRecord(
+                    accountDir.resolve(FILE_VAULT_OK), candidateKey, "vault-ok");
+            return VAULT_OK_MARKER.equals(new String(checkBytes, StandardCharsets.UTF_8));
+        } catch (LocalVault.WrongVaultPasswordException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Verifies the account's normal password against the encrypted local vault, then stores ONLY
+     * a salted PBKDF2-HMAC-SHA256 hash of {@code duressPassword}.
+     */
+    public synchronized void saveDuressPassword(char[] currentPassword, char[] duressPassword)
+            throws IOException, GeneralSecurityException {
+        if (!verifyVaultPassword(currentPassword)) {
+            throw new LocalVault.WrongVaultPasswordException("Current normal password is incorrect.");
+        }
+        if (duressPassword == null || duressPassword.length < AuthCrypto.MIN_DURESS_PASSWORD_LENGTH) {
+            throw new IllegalArgumentException(
+                    "Duress password must be at least " + AuthCrypto.MIN_DURESS_PASSWORD_LENGTH + " characters.");
+        }
+        if (Arrays.equals(currentPassword, duressPassword)) {
+            throw new IllegalArgumentException("Duress password must differ from your normal password.");
+        }
+        LocalVault.DuressRecord record = AuthCrypto.createDuressRecord(duressPassword);
+        LocalVault.writeDuressRecord(accountDir.resolve(FILE_DURESS), record);
+    }
+
+    public synchronized LocalVault.DuressRecord loadDuressRecord() {
+        return LocalVault.readDuressRecord(accountDir.resolve(FILE_DURESS));
+    }
+
+    /**
+     * Panic wipe: removes the entire local account directory (keys, history, contacts, duress hash).
+     */
+    public synchronized void wipeAccountDirectory() throws IOException {
+        LocalVault.deleteDirectoryRecursively(accountDir);
+    }
+
+    public synchronized void saveReceivedShares(SecretKey vaultKey, Collection<ReceivedShare> shares)
+            throws IOException, GeneralSecurityException {
+        List<ReceivedShare> bounded = new ArrayList<>();
+        if (shares != null) {
+            for (ReceivedShare share : shares) {
+                if (share != null) {
+                    bounded.add(share);
+                    if (bounded.size() >= 200) {
+                        break;
+                    }
+                }
+            }
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            out.writeInt(bounded.size());
+            for (ReceivedShare s : bounded) {
+                out.writeUTF(s.id());
+                out.writeUTF(s.vaultId());
+                out.writeInt(s.shareIndex());
+                out.writeInt(s.threshold());
+                out.writeInt(s.total());
+                out.writeUTF(s.from());
+                out.writeUTF(s.share());
+                out.writeLong(s.receivedAtMs());
+            }
+            out.flush();
+        }
+        LocalVault.writeEncryptedRecord(
+                accountDir.resolve(FILE_RECEIVED_SHARES),
+                vaultKey,
+                "received-shares",
+                baos.toByteArray());
+    }
+
+    public synchronized List<ReceivedShare> loadReceivedShares(SecretKey vaultKey)
+            throws IOException, GeneralSecurityException {
+        Path file = accountDir.resolve(FILE_RECEIVED_SHARES);
+        if (!Files.exists(file)) {
+            return List.of();
+        }
+        byte[] plain = LocalVault.readEncryptedRecord(file, vaultKey, "received-shares");
+        List<ReceivedShare> out = new ArrayList<>();
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(plain))) {
+            int count = in.readInt();
+            if (count < 0 || count > 200) {
+                throw new IOException("Invalid received share count");
+            }
+            for (int i = 0; i < count; i++) {
+                String id = in.readUTF();
+                String vaultId = in.readUTF();
+                int shareIndex = in.readInt();
+                int threshold = in.readInt();
+                int total = in.readInt();
+                String from = in.readUTF();
+                String share = in.readUTF();
+                long receivedAt = in.readLong();
+                out.add(new ReceivedShare(id, vaultId, shareIndex, threshold, total, from, share, receivedAt));
+            }
+        }
+        return out;
     }
 
     public synchronized void deleteRoomHistory(String roomId) throws IOException {

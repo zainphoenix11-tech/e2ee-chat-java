@@ -3,13 +3,16 @@ package com.e2ee.client;
 import com.e2ee.client.store.AccountStorage;
 import com.e2ee.client.store.ContactStore;
 import com.e2ee.common.Envelope;
+import com.e2ee.crypto.Aes;
 import com.e2ee.crypto.EnvelopeCrypto;
 import com.e2ee.crypto.Fingerprint;
+import com.e2ee.crypto.GroupVault;
 import com.e2ee.crypto.Keybook;
 import com.e2ee.crypto.ReplayCache;
 import com.e2ee.crypto.Rsa;
 import com.e2ee.crypto.Signing;
 
+import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.PublicKey;
@@ -30,7 +33,7 @@ import java.util.function.LongSupplier;
 public final class E2eeSession {
 
     public sealed interface IncomingResult
-            permits PeerPinned, PeerAlreadyPinned, KeyChanged, TextMessage, Dropped, Ignored {
+            permits PeerPinned, PeerAlreadyPinned, KeyChanged, TextMessage, KeyShareMessage, Dropped, Ignored {
     }
 
     public record PeerPinned(String roomId, String userId, String displayName, boolean shouldReplyHello)
@@ -45,6 +48,11 @@ public final class E2eeSession {
     }
 
     public record TextMessage(String roomId, String from, String text, long ts, long expiresAt)
+            implements IncomingResult {
+    }
+
+    public record KeyShareMessage(
+            String roomId, String from, GroupVault.KeySharePayload payload, long ts)
             implements IncomingResult {
     }
 
@@ -295,6 +303,41 @@ public final class E2eeSession {
                 ecdsaKeyPair.getPrivate());
     }
 
+    /**
+     * Encrypts a single Shamir {@code key-share} envelope wrapped exclusively for ONE recipient.
+     */
+    public Envelope encryptKeyShare(
+            String roomId, String recipientId, GroupVault.KeySharePayload payload)
+            throws GeneralSecurityException {
+        if (recipientId == null || recipientId.equals(userId)) {
+            throw new IllegalArgumentException("Key share recipient must be a peer");
+        }
+        if (payload == null) {
+            throw new IllegalArgumentException("Key share payload must not be null");
+        }
+        if (keybook.isBlocked(recipientId)) {
+            throw new GeneralSecurityException("Recipient is blocked due to key change: " + recipientId);
+        }
+        Keybook.PeerKeys peer = keybook.getPeer(recipientId);
+        if (peer == null) {
+            throw new GeneralSecurityException("No pinned public key for recipient: " + recipientId);
+        }
+        byte[] encoded = payload.encode();
+        try {
+            return EnvelopeCrypto.encryptForRecipients(
+                    encoded,
+                    "key-share",
+                    roomId,
+                    userId,
+                    clock.getAsLong(),
+                    0L,
+                    Map.of(recipientId, peer.rsaPublicKey()),
+                    ecdsaKeyPair.getPrivate());
+        } finally {
+            Aes.zero(encoded);
+        }
+    }
+
     public void clearRoomHelloState(String roomId) {
         if (roomId == null) {
             return;
@@ -359,6 +402,27 @@ public final class E2eeSession {
                 return new TextMessage(roomId, from, text, envelope.getTs(), expiresAt);
             } catch (GeneralSecurityException e) {
                 return new Dropped(roomId, from, "decrypt-failed");
+            }
+        }
+
+        if ("key-share".equals(envelope.getType())) {
+            // Key-share envelopes must be wrapped for one recipient only.
+            if (envelope.getWrappedKeys().size() != 1
+                    || !envelope.getWrappedKeys().containsKey(userId)) {
+                return new Dropped(roomId, from, "not-addressed-to-self");
+            }
+            byte[] plain = null;
+            try {
+                plain = EnvelopeCrypto.open(
+                        envelope, userId, rsaKeyPair.getPrivate(), sender.ecdsaPublicKey());
+                GroupVault.KeySharePayload payload = GroupVault.KeySharePayload.decode(plain);
+                return new KeyShareMessage(roomId, from, payload, envelope.getTs());
+            } catch (IOException e) {
+                return new Dropped(roomId, from, "invalid-key-share");
+            } catch (GeneralSecurityException e) {
+                return new Dropped(roomId, from, "decrypt-failed");
+            } finally {
+                Aes.zero(plain);
             }
         }
 
