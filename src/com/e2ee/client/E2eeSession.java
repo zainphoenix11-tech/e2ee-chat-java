@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 
 /**
  * Per-client E2EE session state coordinating identity keys, pinned peer {@link Keybook},
@@ -60,13 +61,19 @@ public final class E2eeSession {
     private final Keybook keybook = new Keybook();
     private final ReplayCache replayCache = new ReplayCache();
     private final Set<String> answeredHellos = ConcurrentHashMap.newKeySet();
+    private final LongSupplier clock;
 
     public E2eeSession(String userId) {
-        this(userId, userId, Rsa.generateKeyPair(), Signing.generateKeyPair());
+        this(userId, userId, Rsa.generateKeyPair(), Signing.generateKeyPair(), System::currentTimeMillis);
     }
 
     public E2eeSession(AccountStorage.UnlockedAccount account) {
-        this(account.username(), account.username(), account.rsaKeyPair(), account.ecdsaKeyPair());
+        this(
+                account.username(),
+                account.username(),
+                account.rsaKeyPair(),
+                account.ecdsaKeyPair(),
+                System::currentTimeMillis);
         keybook.restoreState(account.pinnedPeers(), account.verifiedFingerprints());
         replayCache.restoreSignatures(account.replaySignatures());
         if (account.contacts() != null) {
@@ -82,6 +89,15 @@ public final class E2eeSession {
     }
 
     public E2eeSession(String userId, String displayName, KeyPair rsaKeyPair, KeyPair ecdsaKeyPair) {
+        this(userId, displayName, rsaKeyPair, ecdsaKeyPair, System::currentTimeMillis);
+    }
+
+    public E2eeSession(
+            String userId,
+            String displayName,
+            KeyPair rsaKeyPair,
+            KeyPair ecdsaKeyPair,
+            LongSupplier clock) {
         if (!Envelope.isValidIdentifier(userId)) {
             throw new IllegalArgumentException("Invalid userId");
         }
@@ -92,6 +108,7 @@ public final class E2eeSession {
         this.displayName = (displayName == null || displayName.isBlank()) ? userId : displayName.trim();
         this.rsaKeyPair = rsaKeyPair;
         this.ecdsaKeyPair = ecdsaKeyPair;
+        this.clock = clock == null ? System::currentTimeMillis : clock;
     }
 
     public String getUserId() {
@@ -240,13 +257,40 @@ public final class E2eeSession {
 
     public Envelope encryptText(String roomId, String text, Collection<String> memberIds)
             throws GeneralSecurityException {
+        return encryptText(roomId, text, memberIds, 0L);
+    }
+
+    public Envelope encryptText(
+            String roomId, String text, Collection<String> memberIds, long expiresAt)
+            throws GeneralSecurityException {
+        if (expiresAt < 0L) {
+            throw new IllegalArgumentException("expiresAt must be non-negative");
+        }
         Map<String, PublicKey> recipients = resolveRecipientKeys(memberIds);
         return EnvelopeCrypto.encryptTextForRecipients(
                 text,
                 roomId,
                 userId,
-                System.currentTimeMillis(),
-                0L,
+                clock.getAsLong(),
+                expiresAt,
+                recipients,
+                ecdsaKeyPair.getPrivate());
+    }
+
+    public Envelope encryptTextBytes(
+            String roomId, byte[] utf8Bytes, Collection<String> memberIds, long expiresAt)
+            throws GeneralSecurityException {
+        if (expiresAt < 0L) {
+            throw new IllegalArgumentException("expiresAt must be non-negative");
+        }
+        Map<String, PublicKey> recipients = resolveRecipientKeys(memberIds);
+        return EnvelopeCrypto.encryptForRecipients(
+                utf8Bytes,
+                "text",
+                roomId,
+                userId,
+                clock.getAsLong(),
+                expiresAt,
                 recipients,
                 ecdsaKeyPair.getPrivate());
     }
@@ -270,6 +314,14 @@ public final class E2eeSession {
      * Verifies, checks replay protection, updates {@link Keybook}, and decrypts incoming envelopes.
      */
     public synchronized IncomingResult processIncoming(Envelope envelope) {
+        return processIncoming(envelope, clock.getAsLong());
+    }
+
+    /**
+     * Verifies, checks replay protection, drops already-expired envelopes, and decrypts payloads
+     * evaluated against {@code nowMillis}.
+     */
+    public synchronized IncomingResult processIncoming(Envelope envelope, long nowMillis) {
         if (envelope == null || envelope.getVersion() != Envelope.VERSION) {
             return new Dropped("", "", "invalid-envelope");
         }
@@ -285,7 +337,7 @@ public final class E2eeSession {
             return new Dropped(roomId, from, keybook.isBlocked(from) ? "peer-blocked" : "unknown-sender");
         }
 
-        // Verify signature FIRST before checking block state, replay, or decryption.
+        // Verify signature FIRST before checking block state, replay, expiry, or decryption.
         if (!Signing.verifyEnvelope(envelope, sender.ecdsaPublicKey())) {
             return new Dropped(roomId, from, "invalid-signature");
         }
@@ -297,10 +349,14 @@ public final class E2eeSession {
         }
 
         if ("text".equals(envelope.getType())) {
+            long expiresAt = envelope.getExpiresAt();
+            if (expiresAt != 0L && (expiresAt < 0L || expiresAt <= nowMillis)) {
+                return new Dropped(roomId, from, "expired");
+            }
             try {
                 String text = EnvelopeCrypto.openText(
                         envelope, userId, rsaKeyPair.getPrivate(), sender.ecdsaPublicKey());
-                return new TextMessage(roomId, from, text, envelope.getTs(), envelope.getExpiresAt());
+                return new TextMessage(roomId, from, text, envelope.getTs(), expiresAt);
             } catch (GeneralSecurityException e) {
                 return new Dropped(roomId, from, "decrypt-failed");
             }

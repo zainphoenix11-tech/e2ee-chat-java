@@ -129,6 +129,18 @@ public final class DarkTheme {
         UIManager.put("TextArea.selectionForeground", fgPrimary);
         UIManager.put("TextArea.font", MONO_FONT);
 
+        UIManager.put("TextPane.background", bgPrimary);
+        UIManager.put("TextPane.foreground", fgPrimary);
+        UIManager.put("TextPane.caretForeground", fgPrimary);
+        UIManager.put("TextPane.selectionBackground", accent);
+        UIManager.put("TextPane.selectionForeground", fgPrimary);
+
+        UIManager.put("ComboBox.background", bgSurface);
+        UIManager.put("ComboBox.foreground", fgPrimary);
+        UIManager.put("ComboBox.selectionBackground", accent);
+        UIManager.put("ComboBox.selectionForeground", fgPrimary);
+        UIManager.put("ComboBox.font", UI_FONT);
+
         UIManager.put("List.background", bgSurface);
         UIManager.put("List.foreground", fgPrimary);
         UIManager.put("List.selectionBackground", accent);

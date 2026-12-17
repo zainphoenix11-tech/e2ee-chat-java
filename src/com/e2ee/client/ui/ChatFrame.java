@@ -4,6 +4,7 @@ import com.e2ee.client.AuthClient;
 import com.e2ee.client.ChatClient;
 import com.e2ee.client.ChatClientListener;
 import com.e2ee.client.E2eeSession;
+import com.e2ee.client.EphemeralMessageManager;
 import com.e2ee.client.store.AccountStorage;
 import com.e2ee.client.store.ContactStore;
 import com.e2ee.common.Control;
@@ -16,6 +17,7 @@ import javax.swing.BorderFactory;
 import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
 import javax.swing.JButton;
+import javax.swing.JComboBox;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JList;
@@ -23,23 +25,22 @@ import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
-import javax.swing.JTextField;
 import javax.swing.ListSelectionModel;
 import javax.swing.SwingUtilities;
 import java.awt.BorderLayout;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
+import java.awt.event.KeyAdapter;
+import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.PublicKey;
-import java.time.Instant;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -59,14 +60,13 @@ import java.util.concurrent.Executors;
 public final class ChatFrame extends JFrame implements ChatClientListener {
 
     private static final long serialVersionUID = 1L;
-    private static final DateTimeFormatter TIME_FMT =
-            DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
 
     private final ChatClient client;
     private final E2eeSession session;
     private final AccountStorage accountStorage;
     private final SecretKey vaultKey;
     private final ContactStore contactStore;
+    private final EphemeralMessageManager ephemeralManager = new EphemeralMessageManager();
     private final Map<String, List<AccountStorage.StoredMessage>> roomHistories = new LinkedHashMap<>();
     private final Map<String, List<String>> presenceByRoom = new LinkedHashMap<>();
     private final Map<String, Integer> unreadByRoom = new LinkedHashMap<>();
@@ -79,11 +79,13 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final JLabel statusLabel = new JLabel("Connecting...");
     private final JLabel roomLabel = new JLabel();
     private final JLabel offlineBanner = new JLabel();
-    private final JTextArea transcriptArea = new JTextArea();
+    private final CodeMessagePane transcriptPane = new CodeMessagePane();
     private final DefaultListModel<String> membersModel = new DefaultListModel<>();
     private final JList<String> membersList = new JList<>(membersModel);
     private final JButton verifyPeerButton = new JButton("Verify Peer");
-    private final JTextField messageField = new JTextField();
+    private final JTextArea messageArea = new JTextArea(2, 20);
+    private final JComboBox<EphemeralMessageManager.TimerOption> timerCombo =
+            new JComboBox<>(EphemeralMessageManager.TimerOption.values());
     private final JButton sendButton = new JButton("Send");
     private final ServerInspectorDialog inspectorDialog;
     private final KeyChangeBanner keyChangeBanner;
@@ -177,6 +179,12 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
         setMinimumSize(new Dimension(1080, 620));
         buildUi();
+        ephemeralManager.bindSwingTimer((nowMs, expiredCount) -> {
+            transcriptPane.updateEphemeralCountdowns(nowMs);
+            if (expiredCount > 0) {
+                transcriptPane.removeExpiredEphemeralMessages(nowMs);
+            }
+        });
         renderHistoryForRoom(this.currentRoom);
         refreshAllUi();
         pack();
@@ -294,14 +302,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         offlineBanner.setVisible(false);
         centerPanel.add(offlineBanner, BorderLayout.NORTH);
 
-        transcriptArea.setEditable(false);
-        transcriptArea.setLineWrap(true);
-        transcriptArea.setWrapStyleWord(true);
-        transcriptArea.setBackground(DarkTheme.BG_PRIMARY);
-        transcriptArea.setForeground(DarkTheme.TEXT_PRIMARY);
-        transcriptArea.setFont(DarkTheme.MONO_FONT);
-        transcriptArea.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
-        centerPanel.add(new JScrollPane(transcriptArea), BorderLayout.CENTER);
+        centerPanel.add(new JScrollPane(transcriptPane), BorderLayout.CENTER);
         root.add(centerPanel, BorderLayout.CENTER);
 
         // Right: room members list from PRESENCE control frames + Verify Peer action.
@@ -341,17 +342,49 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         sidePanel.add(verifyPeerButton, BorderLayout.SOUTH);
         root.add(sidePanel, BorderLayout.EAST);
 
-        // Bottom: message composer.
+        // Bottom: multi-line message composer (Enter = send, Shift+Enter = newline) + self-destruct timer.
         JPanel composer = new JPanel(new BorderLayout(8, 0));
         composer.setBackground(DarkTheme.BG_PANEL);
-        messageField.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(6, 8, 6, 8)));
-        messageField.addActionListener(e -> onSend());
+
+        messageArea.setLineWrap(true);
+        messageArea.setWrapStyleWord(false);
+        messageArea.setBackground(DarkTheme.BG_SURFACE);
+        messageArea.setForeground(DarkTheme.TEXT_PRIMARY);
+        messageArea.setCaretColor(DarkTheme.TEXT_PRIMARY);
+        messageArea.setFont(DarkTheme.MONO_FONT);
+        messageArea.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
+        messageArea.addKeyListener(new KeyAdapter() {
+            @Override
+            public void keyPressed(KeyEvent e) {
+                if (e.getKeyCode() == KeyEvent.VK_ENTER && !e.isShiftDown()) {
+                    e.consume();
+                    onSend();
+                } else if (e.getKeyCode() == KeyEvent.VK_ENTER && e.isShiftDown()) {
+                    e.consume();
+                    messageArea.insert("\n", messageArea.getCaretPosition());
+                }
+            }
+        });
+        JScrollPane messageScroll = new JScrollPane(messageArea);
+        messageScroll.setBorder(BorderFactory.createLineBorder(DarkTheme.BORDER, 1));
+        composer.add(messageScroll, BorderLayout.CENTER);
+
+        JPanel composerActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 4));
+        composerActions.setBackground(DarkTheme.BG_PANEL);
+        JLabel timerLabel = new JLabel("Self-destruct:");
+        timerLabel.setForeground(DarkTheme.TEXT_MUTED);
+        timerLabel.setFont(DarkTheme.UI_FONT);
+        timerCombo.setBackground(DarkTheme.BG_SURFACE);
+        timerCombo.setForeground(DarkTheme.TEXT_PRIMARY);
+        timerCombo.setFont(DarkTheme.UI_FONT);
+        timerCombo.setFocusable(false);
+        timerCombo.setToolTipText("Auto-delete sent messages after timer expires");
         DarkTheme.styleButton(sendButton, DarkTheme.ButtonStyle.PRIMARY);
         sendButton.addActionListener(e -> onSend());
-        composer.add(messageField, BorderLayout.CENTER);
-        composer.add(sendButton, BorderLayout.EAST);
+        composerActions.add(timerLabel);
+        composerActions.add(timerCombo);
+        composerActions.add(sendButton);
+        composer.add(composerActions, BorderLayout.EAST);
         root.add(composer, BorderLayout.SOUTH);
 
         setContentPane(root);
@@ -399,7 +432,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
 
         updateRoomHeaderLabel();
-        transcriptArea.setText("");
+        transcriptPane.clearTranscript();
         if (target.isEmpty()) {
             appendSystem("Select a contact on the left or join a group room to start chatting.");
         } else {
@@ -470,6 +503,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             // Best-effort leave.
         }
         session.clearRoomHelloState(dmRoom);
+        ephemeralManager.wipeRoom(dmRoom);
         roomHistories.remove(dmRoom);
         presenceByRoom.remove(dmRoom);
         unreadByRoom.remove(dmRoom);
@@ -525,6 +559,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             // Best-effort leave.
         }
         session.clearRoomHelloState(roomId);
+        ephemeralManager.wipeRoom(roomId);
         presenceByRoom.remove(roomId);
         unreadByRoom.remove(roomId);
 
@@ -550,11 +585,11 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             appendSystem("Cannot send: " + dmPeer + " is offline.");
             return;
         }
-        String text = messageField.getText();
+        String text = messageArea.getText();
         if (text == null || text.isBlank()) {
             return;
         }
-        String trimmed = text.trim();
+        String trimmed = text.stripTrailing();
         Map<String, PublicKey> recipients = session.resolveRecipientKeys(currentRoomMembers);
         List<String> blockedInRoom = session.getBlockedPeersIn(currentRoomMembers);
         if (recipients.isEmpty()) {
@@ -567,13 +602,37 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             }
             return;
         }
+        EphemeralMessageManager.TimerOption selectedTimer =
+                (EphemeralMessageManager.TimerOption) timerCombo.getSelectedItem();
+        long ttlMs = selectedTimer == null ? 0L : selectedTimer.durationMs();
+        long nowMs = System.currentTimeMillis();
+        long expiresAt = ttlMs > 0L ? nowMs + ttlMs : 0L;
         try {
-            Envelope env = session.encryptText(currentRoom, trimmed, currentRoomMembers);
-            client.sendEnvelope(env);
-            messageField.setText("");
-            appendChat(env.getTs(), client.getDisplayName() + " (you)", trimmed);
-            recordAndPersistMessage(currentRoom, new AccountStorage.StoredMessage(
-                    session.getUserId(), trimmed, env.getTs(), true, env.getExpiresAt()));
+            if (expiresAt > 0L) {
+                byte[] utf8 = trimmed.getBytes(StandardCharsets.UTF_8);
+                Envelope env = session.encryptTextBytes(currentRoom, utf8, currentRoomMembers, expiresAt);
+                client.sendEnvelope(env);
+                messageArea.setText("");
+                long renderNow = System.currentTimeMillis();
+                EphemeralMessageManager.EphemeralEntry entry = ephemeralManager.addMessage(
+                        currentRoom,
+                        session.getUserId(),
+                        true,
+                        utf8,
+                        env.getTs(),
+                        env.getExpiresAt(),
+                        renderNow);
+                if (entry != null) {
+                    transcriptPane.appendEphemeralChatMessage(entry, renderNow);
+                }
+            } else {
+                Envelope env = session.encryptText(currentRoom, trimmed, currentRoomMembers, 0L);
+                client.sendEnvelope(env);
+                messageArea.setText("");
+                appendChat(env.getTs(), client.getDisplayName() + " (you)", true, trimmed);
+                recordAndPersistMessage(currentRoom, new AccountStorage.StoredMessage(
+                        session.getUserId(), trimmed, env.getTs(), true, 0L));
+            }
             if (!blockedInRoom.isEmpty()) {
                 appendSystem("Note: excluded blocked peer(s) from encryption: "
                         + String.join(", ", blockedInRoom));
@@ -612,7 +671,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private void refreshOfflineBannerAndComposer() {
         if (currentRoom == null || currentRoom.isEmpty()) {
             offlineBanner.setVisible(false);
-            messageField.setEnabled(false);
+            messageArea.setEnabled(false);
+            timerCombo.setEnabled(false);
             sendButton.setEnabled(false);
             return;
         }
@@ -623,7 +683,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 offlineBanner.setText(dmPeer
                         + " is offline. Messages can only be delivered when both of you are online.");
                 offlineBanner.setVisible(true);
-                messageField.setEnabled(false);
+                messageArea.setEnabled(false);
+                timerCombo.setEnabled(false);
                 sendButton.setEnabled(false);
                 revalidate();
                 return;
@@ -631,7 +692,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
         offlineBanner.setVisible(false);
         boolean canSend = client.isConnected();
-        messageField.setEnabled(canSend);
+        messageArea.setEnabled(canSend);
+        timerCombo.setEnabled(canSend);
         sendButton.setEnabled(canSend);
         revalidate();
     }
@@ -933,13 +995,34 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                         + "' in '" + changed.roomId()
                         + "' announced keys that do not match trusted/directory keys! Peer is now BLOCKED.");
             } else if (result instanceof E2eeSession.TextMessage msg) {
-                recordAndPersistMessage(msg.roomId(), new AccountStorage.StoredMessage(
-                        msg.from(), msg.text(), msg.ts(), false, msg.expiresAt()));
-                if (currentRoom.equals(msg.roomId())) {
-                    appendChat(msg.ts(), msg.from(), msg.text());
+                if (msg.expiresAt() > 0L) {
+                    long nowMs = System.currentTimeMillis();
+                    byte[] utf8 = msg.text().getBytes(StandardCharsets.UTF_8);
+                    EphemeralMessageManager.EphemeralEntry entry = ephemeralManager.addMessage(
+                            msg.roomId(),
+                            msg.from(),
+                            false,
+                            utf8,
+                            msg.ts(),
+                            msg.expiresAt(),
+                            nowMs);
+                    if (entry != null) {
+                        if (currentRoom.equals(msg.roomId())) {
+                            transcriptPane.appendEphemeralChatMessage(entry, nowMs);
+                        } else {
+                            unreadByRoom.merge(msg.roomId(), 1, Integer::sum);
+                            refreshSidebar();
+                        }
+                    }
                 } else {
-                    unreadByRoom.merge(msg.roomId(), 1, Integer::sum);
-                    refreshSidebar();
+                    recordAndPersistMessage(msg.roomId(), new AccountStorage.StoredMessage(
+                            msg.from(), msg.text(), msg.ts(), false, 0L));
+                    if (currentRoom.equals(msg.roomId())) {
+                        appendChat(msg.ts(), msg.from(), false, msg.text());
+                    } else {
+                        unreadByRoom.merge(msg.roomId(), 1, Integer::sum);
+                        refreshSidebar();
+                    }
                 }
                 persistReplayCache();
             } else if (result instanceof E2eeSession.Dropped dropped) {
@@ -961,16 +1044,12 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         SwingUtilities.invokeLater(() -> appendSystem("Error: " + message));
     }
 
-    private void appendChat(long ts, String sender, String text) {
-        String time = TIME_FMT.format(Instant.ofEpochMilli(ts));
-        transcriptArea.append("[" + time + "] " + sender + ": " + text + "\n");
-        transcriptArea.setCaretPosition(transcriptArea.getDocument().getLength());
+    private void appendChat(long ts, String sender, boolean own, String text) {
+        transcriptPane.appendChatMessage(ts, sender, own, text);
     }
 
     private void appendSystem(String text) {
-        String time = TIME_FMT.format(Instant.now());
-        transcriptArea.append("[" + time + "] * " + text + "\n");
-        transcriptArea.setCaretPosition(transcriptArea.getDocument().getLength());
+        transcriptPane.appendSystem(text);
     }
 
     private void renderHistoryForRoom(String roomId) {
@@ -978,13 +1057,17 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             return;
         }
         List<AccountStorage.StoredMessage> history = roomHistories.get(roomId);
-        if (history == null || history.isEmpty()) {
-            return;
+        if (history != null && !history.isEmpty()) {
+            appendSystem("Restored " + history.size() + " encrypted message(s) from local vault:");
+            for (AccountStorage.StoredMessage msg : history) {
+                String label = msg.own() ? msg.from() + " (you)" : msg.from();
+                appendChat(msg.ts(), label, msg.own(), msg.text());
+            }
         }
-        appendSystem("Restored " + history.size() + " encrypted message(s) from local vault:");
-        for (AccountStorage.StoredMessage msg : history) {
-            String label = msg.own() ? msg.from() + " (you)" : msg.from();
-            appendChat(msg.ts(), label, msg.text());
+        long nowMs = System.currentTimeMillis();
+        ephemeralManager.pruneExpired(nowMs);
+        for (EphemeralMessageManager.EphemeralEntry entry : ephemeralManager.getMessages(roomId)) {
+            transcriptPane.appendEphemeralChatMessage(entry, nowMs);
         }
     }
 
@@ -1056,6 +1139,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void shutdownClientAndVault(boolean logout) {
+        ephemeralManager.stopSwingTimer();
+        ephemeralManager.wipeAll();
         inspectorDialog.dispose();
         if (logout) {
             client.logoutAndDisconnect();
