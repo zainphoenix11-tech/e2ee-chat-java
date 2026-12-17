@@ -3,13 +3,17 @@ package com.e2ee.client.ui;
 import com.e2ee.client.AuthClient;
 import com.e2ee.client.ChatClient;
 import com.e2ee.client.ChatClientListener;
+import com.e2ee.client.CodePadCodec;
 import com.e2ee.client.E2eeSession;
 import com.e2ee.client.EphemeralMessageManager;
+import com.e2ee.client.FileTransferManager;
+import com.e2ee.client.WhiteboardCodec;
 import com.e2ee.client.store.AccountStorage;
 import com.e2ee.client.store.ContactStore;
 import com.e2ee.client.store.DecoyData;
 import com.e2ee.common.Control;
 import com.e2ee.common.Envelope;
+import com.e2ee.common.FileTransferProtocol;
 import com.e2ee.crypto.Fingerprint;
 import com.e2ee.crypto.GroupVault;
 import com.e2ee.crypto.Keybook;
@@ -20,15 +24,19 @@ import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
 import javax.swing.JButton;
 import javax.swing.JComboBox;
+import javax.swing.JFileChooser;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JList;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
+import javax.swing.JTabbedPane;
 import javax.swing.JTextArea;
 import javax.swing.ListSelectionModel;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
+import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.BorderLayout;
 import java.awt.Component;
 import java.awt.Dimension;
@@ -39,11 +47,13 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.PublicKey;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -71,12 +81,14 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final boolean decoyMode;
     private final Map<String, Boolean> decoyVerifiedPeers;
     private final EphemeralMessageManager ephemeralManager = new EphemeralMessageManager();
+    private final FileTransferManager fileTransferManager = new FileTransferManager();
     private final Map<String, List<AccountStorage.StoredMessage>> roomHistories = new LinkedHashMap<>();
     private final List<AccountStorage.ReceivedShare> receivedShares = new ArrayList<>();
     private final Map<String, List<String>> presenceByRoom = new LinkedHashMap<>();
     private final Map<String, Integer> unreadByRoom = new LinkedHashMap<>();
     private final Set<String> joinedGroupRooms = new LinkedHashSet<>();
     private final ExecutorService persistExecutor;
+    private final ExecutorService fileSendExecutor;
     private final Set<String> currentRoomMembers = new LinkedHashSet<>();
     private volatile String currentRoom;
 
@@ -84,11 +96,16 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final JLabel statusLabel = new JLabel("Connecting...");
     private final JLabel roomLabel = new JLabel();
     private final JLabel offlineBanner = new JLabel();
+    private final JTabbedPane conversationTabs = new JTabbedPane();
     private final CodeMessagePane transcriptPane = new CodeMessagePane();
+    private final FileTransferPanel fileTransferPanel = new FileTransferPanel();
+    private final WhiteboardPanel whiteboardPanel;
+    private final CodePadPanel codePadPanel;
     private final DefaultListModel<String> membersModel = new DefaultListModel<>();
     private final JList<String> membersList = new JList<>(membersModel);
     private final JButton verifyPeerButton = new JButton("Verify Peer");
     private final JTextArea messageArea = new JTextArea(2, 20);
+    private final JButton sendFileButton = new JButton("Send File...");
     private final JComboBox<EphemeralMessageManager.TimerOption> timerCombo =
             new JComboBox<>(EphemeralMessageManager.TimerOption.values());
     private final JButton sendButton = new JButton("Send");
@@ -98,6 +115,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private GroupVaultDialog groupVaultDialog;
     private final KeyChangeBanner keyChangeBanner;
     private final SidebarPanel sidebarPanel;
+    private Timer fileTimeoutTimer;
 
     public ChatFrame(ChatClient client, String initialRoom) {
         this(client, initialRoom, null, null);
@@ -121,7 +139,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             this.roomHistories.put(entry.getKey(), new ArrayList<>(entry.getValue()));
         }
         this.persistExecutor = null;
+        this.fileSendExecutor = null;
         this.currentRoom = decoy.initialRoomId() == null ? "" : decoy.initialRoomId();
+        this.whiteboardPanel = new WhiteboardPanel(this::sendWhiteboardPayload);
+        this.codePadPanel = new CodePadPanel(session.getUserId(), this::sendCodePadState);
         this.inspectorDialog = new ServerInspectorDialog(this);
         this.keyChangeBanner = createKeyChangeBanner();
         this.sidebarPanel = createSidebarPanel(true);
@@ -164,10 +185,17 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                     return t;
                 })
                 : null;
+        this.fileSendExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "e2ee-file-send");
+            t.setDaemon(true);
+            return t;
+        });
         this.currentRoom = initialRoom == null ? "" : initialRoom.trim();
         if (!this.currentRoom.isEmpty() && !this.currentRoom.startsWith("dm:")) {
             this.joinedGroupRooms.add(this.currentRoom);
         }
+        this.whiteboardPanel = new WhiteboardPanel(this::sendWhiteboardPayload);
+        this.codePadPanel = new CodePadPanel(session.getUserId(), this::sendCodePadState);
         this.inspectorDialog = new ServerInspectorDialog(this);
         this.keyChangeBanner = createKeyChangeBanner();
         this.sidebarPanel = createSidebarPanel(accountStorage != null);
@@ -241,6 +269,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 transcriptPane.removeExpiredEphemeralMessages(nowMs);
             }
         });
+        fileTimeoutTimer = new Timer(1000, e -> pruneExpiredFileTransfers());
+        fileTimeoutTimer.start();
+        fileTransferPanel.setCurrentRoom(this.currentRoom);
         renderHistoryForRoom(this.currentRoom);
         refreshAllUi();
         pack();
@@ -354,7 +385,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         // Left: Contacts and Group Rooms sidebar.
         root.add(sidebarPanel, BorderLayout.WEST);
 
-        // Center: offline DM warning banner + decrypted message transcript.
+        // Center: offline DM warning banner + per-conversation tabs (Chat, Whiteboard, Code Pad).
         JPanel centerPanel = new JPanel(new BorderLayout(0, 6));
         centerPanel.setBackground(DarkTheme.BG_PANEL);
 
@@ -368,7 +399,71 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         offlineBanner.setVisible(false);
         centerPanel.add(offlineBanner, BorderLayout.NORTH);
 
-        centerPanel.add(new JScrollPane(transcriptPane), BorderLayout.CENTER);
+        JPanel chatTabPanel = new JPanel(new BorderLayout(0, 6));
+        chatTabPanel.setBackground(DarkTheme.BG_PANEL);
+        chatTabPanel.setBorder(BorderFactory.createEmptyBorder(6, 6, 6, 6));
+        chatTabPanel.add(new JScrollPane(transcriptPane), BorderLayout.CENTER);
+
+        // Composer: Send File (direct chats) + multi-line message composer + self-destruct timer.
+        JPanel composer = new JPanel(new BorderLayout(8, 0));
+        composer.setBackground(DarkTheme.BG_PANEL);
+
+        messageArea.setLineWrap(true);
+        messageArea.setWrapStyleWord(false);
+        messageArea.setBackground(DarkTheme.BG_SURFACE);
+        messageArea.setForeground(DarkTheme.TEXT_PRIMARY);
+        messageArea.setCaretColor(DarkTheme.TEXT_PRIMARY);
+        messageArea.setFont(DarkTheme.MONO_FONT);
+        messageArea.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
+        messageArea.addKeyListener(new KeyAdapter() {
+            @Override
+            public void keyPressed(KeyEvent e) {
+                if (e.getKeyCode() == KeyEvent.VK_ENTER && !e.isShiftDown()) {
+                    e.consume();
+                    onSend();
+                } else if (e.getKeyCode() == KeyEvent.VK_ENTER && e.isShiftDown()) {
+                    e.consume();
+                    messageArea.insert("\n", messageArea.getCaretPosition());
+                }
+            }
+        });
+        JScrollPane messageScroll = new JScrollPane(messageArea);
+        messageScroll.setBorder(BorderFactory.createLineBorder(DarkTheme.BORDER, 1));
+        composer.add(messageScroll, BorderLayout.CENTER);
+
+        JPanel composerActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 4));
+        composerActions.setBackground(DarkTheme.BG_PANEL);
+        DarkTheme.styleButton(sendFileButton, DarkTheme.ButtonStyle.SECONDARY);
+        sendFileButton.setToolTipText(
+                "Send encrypted file (max 10 MB: png, jpg, gif, webp, pdf, java, py, txt) in online direct chats");
+        sendFileButton.addActionListener(e -> onSendFile());
+        JLabel timerLabel = new JLabel("Self-destruct:");
+        timerLabel.setForeground(DarkTheme.TEXT_MUTED);
+        timerLabel.setFont(DarkTheme.UI_FONT);
+        timerCombo.setBackground(DarkTheme.BG_SURFACE);
+        timerCombo.setForeground(DarkTheme.TEXT_PRIMARY);
+        timerCombo.setFont(DarkTheme.UI_FONT);
+        timerCombo.setFocusable(false);
+        timerCombo.setToolTipText("Auto-delete sent messages after timer expires");
+        DarkTheme.styleButton(sendButton, DarkTheme.ButtonStyle.PRIMARY);
+        sendButton.addActionListener(e -> onSend());
+        composerActions.add(sendFileButton);
+        composerActions.add(timerLabel);
+        composerActions.add(timerCombo);
+        composerActions.add(sendButton);
+        composer.add(composerActions, BorderLayout.EAST);
+
+        JPanel chatBottomStack = new JPanel(new BorderLayout(0, 6));
+        chatBottomStack.setBackground(DarkTheme.BG_PANEL);
+        chatBottomStack.add(fileTransferPanel, BorderLayout.NORTH);
+        chatBottomStack.add(composer, BorderLayout.SOUTH);
+        chatTabPanel.add(chatBottomStack, BorderLayout.SOUTH);
+
+        DarkTheme.styleTabbedPane(conversationTabs);
+        conversationTabs.addTab("Chat", chatTabPanel);
+        conversationTabs.addTab("Whiteboard", whiteboardPanel);
+        conversationTabs.addTab("Code Pad", codePadPanel);
+        centerPanel.add(conversationTabs, BorderLayout.CENTER);
         root.add(centerPanel, BorderLayout.CENTER);
 
         // Right: room members list from PRESENCE control frames + Verify Peer action.
@@ -407,51 +502,6 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         verifyPeerButton.addActionListener(e -> onVerifySelectedPeer());
         sidePanel.add(verifyPeerButton, BorderLayout.SOUTH);
         root.add(sidePanel, BorderLayout.EAST);
-
-        // Bottom: multi-line message composer (Enter = send, Shift+Enter = newline) + self-destruct timer.
-        JPanel composer = new JPanel(new BorderLayout(8, 0));
-        composer.setBackground(DarkTheme.BG_PANEL);
-
-        messageArea.setLineWrap(true);
-        messageArea.setWrapStyleWord(false);
-        messageArea.setBackground(DarkTheme.BG_SURFACE);
-        messageArea.setForeground(DarkTheme.TEXT_PRIMARY);
-        messageArea.setCaretColor(DarkTheme.TEXT_PRIMARY);
-        messageArea.setFont(DarkTheme.MONO_FONT);
-        messageArea.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
-        messageArea.addKeyListener(new KeyAdapter() {
-            @Override
-            public void keyPressed(KeyEvent e) {
-                if (e.getKeyCode() == KeyEvent.VK_ENTER && !e.isShiftDown()) {
-                    e.consume();
-                    onSend();
-                } else if (e.getKeyCode() == KeyEvent.VK_ENTER && e.isShiftDown()) {
-                    e.consume();
-                    messageArea.insert("\n", messageArea.getCaretPosition());
-                }
-            }
-        });
-        JScrollPane messageScroll = new JScrollPane(messageArea);
-        messageScroll.setBorder(BorderFactory.createLineBorder(DarkTheme.BORDER, 1));
-        composer.add(messageScroll, BorderLayout.CENTER);
-
-        JPanel composerActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 4));
-        composerActions.setBackground(DarkTheme.BG_PANEL);
-        JLabel timerLabel = new JLabel("Self-destruct:");
-        timerLabel.setForeground(DarkTheme.TEXT_MUTED);
-        timerLabel.setFont(DarkTheme.UI_FONT);
-        timerCombo.setBackground(DarkTheme.BG_SURFACE);
-        timerCombo.setForeground(DarkTheme.TEXT_PRIMARY);
-        timerCombo.setFont(DarkTheme.UI_FONT);
-        timerCombo.setFocusable(false);
-        timerCombo.setToolTipText("Auto-delete sent messages after timer expires");
-        DarkTheme.styleButton(sendButton, DarkTheme.ButtonStyle.PRIMARY);
-        sendButton.addActionListener(e -> onSend());
-        composerActions.add(timerLabel);
-        composerActions.add(timerCombo);
-        composerActions.add(sendButton);
-        composer.add(composerActions, BorderLayout.EAST);
-        root.add(composer, BorderLayout.SOUTH);
 
         setContentPane(root);
     }
@@ -501,6 +551,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
 
         updateRoomHeaderLabel();
+        fileTransferPanel.setCurrentRoom(target);
         transcriptPane.clearTranscript();
         if (target.isEmpty()) {
             appendSystem("Select a contact on the left or join a group room to start chatting.");
@@ -583,6 +634,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
         session.clearRoomHelloState(dmRoom);
         ephemeralManager.wipeRoom(dmRoom);
+        fileTransferPanel.removeRoom(dmRoom);
+        whiteboardPanel.removeRoom(dmRoom);
+        codePadPanel.removeRoom(dmRoom);
         roomHistories.remove(dmRoom);
         presenceByRoom.remove(dmRoom);
         unreadByRoom.remove(dmRoom);
@@ -645,6 +699,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
         session.clearRoomHelloState(roomId);
         ephemeralManager.wipeRoom(roomId);
+        fileTransferPanel.removeRoom(roomId);
+        whiteboardPanel.removeRoom(roomId);
+        codePadPanel.removeRoom(roomId);
         presenceByRoom.remove(roomId);
         unreadByRoom.remove(roomId);
 
@@ -763,6 +820,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             messageArea.setEnabled(false);
             timerCombo.setEnabled(false);
             sendButton.setEnabled(false);
+            sendFileButton.setEnabled(false);
+            whiteboardPanel.setRoomAndInteractive("", false);
+            codePadPanel.setRoomAndInteractive("", false);
             return;
         }
         String dmPeer = ContactStore.getDmPeerFromRoomId(currentRoom, session.getUserId());
@@ -775,15 +835,25 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 messageArea.setEnabled(false);
                 timerCombo.setEnabled(false);
                 sendButton.setEnabled(false);
+                sendFileButton.setEnabled(false);
+                whiteboardPanel.setRoomAndInteractive(currentRoom, false);
+                codePadPanel.setRoomAndInteractive(currentRoom, false);
                 revalidate();
                 return;
             }
         }
         offlineBanner.setVisible(false);
-        boolean canSend = client != null && client.isConnected();
+        boolean canSend = client != null && client.isConnected() && !decoyMode;
         messageArea.setEnabled(canSend);
         timerCombo.setEnabled(canSend);
         sendButton.setEnabled(canSend);
+        boolean canSendFile = canSend
+                && dmPeer != null
+                && !session.isPeerBlocked(dmPeer)
+                && session.getKeybook().contains(dmPeer);
+        sendFileButton.setEnabled(canSendFile);
+        whiteboardPanel.setRoomAndInteractive(currentRoom, canSend);
+        codePadPanel.setRoomAndInteractive(currentRoom, canSend);
         revalidate();
     }
 
@@ -1148,6 +1218,60 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 if (groupVaultDialog != null && groupVaultDialog.isDisplayable()) {
                     groupVaultDialog.refreshReceivedShares();
                 }
+            } else if (result instanceof E2eeSession.FileChunkMessage fc) {
+                FileTransferManager.IngestResult ingest =
+                        fileTransferManager.ingestChunk(fc.roomId(), fc.from(), fc.chunk());
+                switch (ingest.status()) {
+                    case PROGRESS -> fileTransferPanel.updateIncomingProgress(
+                            ingest.key(),
+                            fc.roomId(),
+                            fc.from(),
+                            ingest.fileName(),
+                            ingest.receivedChunks(),
+                            ingest.totalChunks(),
+                            ingest.receivedBytes());
+                    case COMPLETE -> {
+                        fileTransferPanel.completeIncoming(
+                                ingest.key(),
+                                fc.roomId(),
+                                fc.from(),
+                                ingest.fileName(),
+                                ingest.totalChunks(),
+                                ingest.fileBytes());
+                        if (currentRoom.equals(fc.roomId())) {
+                            appendSystem("Received encrypted file '" + ingest.fileName()
+                                    + "' (" + FileTransferProtocol.formatSize(ingest.receivedBytes())
+                                    + ") from '" + fc.from() + "' (SHA-256 verified). Click Save... below.");
+                        } else {
+                            unreadByRoom.merge(fc.roomId(), 1, Integer::sum);
+                            refreshSidebar();
+                        }
+                    }
+                    case HASH_MISMATCH -> {
+                        fileTransferPanel.failTransfer(
+                                ingest.key(), fc.roomId(), fc.from(), ingest.fileName(), ingest.message());
+                        appendSystem("SECURITY WARNING: " + ingest.message()
+                                + " (" + ingest.fileName() + " from '" + fc.from() + "')");
+                    }
+                    case DISCARDED -> {
+                        fileTransferPanel.failTransfer(
+                                ingest.key(), fc.roomId(), fc.from(), ingest.fileName(), ingest.message());
+                        if (currentRoom.equals(fc.roomId())) {
+                            appendSystem("Discarded file transfer from '" + fc.from()
+                                    + "': " + ingest.message());
+                        }
+                    }
+                    case DUPLICATE -> {
+                        // Duplicate chunk ignored; existing progress stays unchanged.
+                    }
+                }
+                persistReplayCache();
+            } else if (result instanceof E2eeSession.WhiteboardMessage wb) {
+                whiteboardPanel.receivePayload(wb.roomId(), wb.from(), wb.payload());
+                persistReplayCache();
+            } else if (result instanceof E2eeSession.CodePadMessage cp) {
+                codePadPanel.receiveState(cp.roomId(), cp.from(), cp.state());
+                persistReplayCache();
             } else if (result instanceof E2eeSession.Dropped dropped) {
                 if (currentRoom.equals(dropped.roomId())) {
                     appendSystem("Dropped " + envelope.getType() + " from '" + dropped.from()
@@ -1361,9 +1485,157 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         });
     }
 
+    private void onSendFile() {
+        if (decoyMode || client == null || !client.isConnected() || currentRoom == null) {
+            return;
+        }
+        String targetRoom = currentRoom;
+        String dmPeer = ContactStore.getDmPeerFromRoomId(targetRoom, session.getUserId());
+        if (dmPeer == null) {
+            appendSystem("Encrypted file sharing is only available in direct chats.");
+            return;
+        }
+        if (!isDmPeerOnline(targetRoom, dmPeer)) {
+            appendSystem("Cannot send file: " + dmPeer + " is offline.");
+            return;
+        }
+        if (session.isPeerBlocked(dmPeer)) {
+            appendSystem("Cannot send file: '" + dmPeer + "' is BLOCKED due to key change.");
+            return;
+        }
+        if (!session.getKeybook().contains(dmPeer)) {
+            appendSystem("Cannot send file: waiting for '" + dmPeer + "' hello keys.");
+            return;
+        }
+
+        JFileChooser chooser = new JFileChooser();
+        chooser.setDialogTitle("Send Encrypted File to " + dmPeer);
+        chooser.setFileFilter(new FileNameExtensionFilter(
+                "Allowed files (png, jpg, gif, webp, pdf, java, py, txt)",
+                "png", "jpg", "jpeg", "gif", "webp", "pdf", "java", "py", "txt"));
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION || chooser.getSelectedFile() == null) {
+            return;
+        }
+        File selected = chooser.getSelectedFile();
+        FileTransferProtocol.FileValidation validation =
+                FileTransferProtocol.validateFileMetadata(selected.getName(), selected.length());
+        if (!validation.valid()) {
+            JOptionPane.showMessageDialog(
+                    this, validation.error(), "Cannot Send File", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+
+        fileSendExecutor.execute(() -> {
+            String uiKey = null;
+            String fileName = validation.fileName();
+            try {
+                FileTransferManager.PreparedTransfer prepared =
+                        FileTransferManager.prepareOutgoing(selected.toPath());
+                fileName = prepared.fileName();
+                uiKey = "out:" + targetRoom + ":" + prepared.fileId();
+                String key = uiKey;
+                int totalChunks = prepared.chunks().size();
+                long totalBytes = prepared.sizeBytes();
+                SwingUtilities.invokeLater(() -> fileTransferPanel.startOutgoing(
+                        key, targetRoom, dmPeer, prepared.fileName(), totalChunks, totalBytes));
+
+                long sentBytes = 0L;
+                for (int i = 0; i < totalChunks; i++) {
+                    if (!client.isConnected() || Thread.currentThread().isInterrupted()) {
+                        throw new IOException("Disconnected during file transfer");
+                    }
+                    FileTransferProtocol.FileChunk chunk = prepared.chunks().get(i);
+                    Envelope env = session.encryptFileChunk(targetRoom, dmPeer, chunk);
+                    client.sendEnvelope(env);
+                    sentBytes += chunk.data().length;
+                    int sentCount = i + 1;
+                    long bytesSnapshot = sentBytes;
+                    SwingUtilities.invokeLater(() ->
+                            fileTransferPanel.updateOutgoingProgress(key, sentCount, bytesSnapshot));
+                }
+                SwingUtilities.invokeLater(() -> {
+                    fileTransferPanel.completeOutgoing(key, totalBytes);
+                    appendSystem("Sent encrypted file '" + prepared.fileName() + "' ("
+                            + FileTransferProtocol.formatSize(totalBytes) + ") to '" + dmPeer + "'.");
+                });
+            } catch (Exception ex) {
+                String finalKey = uiKey != null ? uiKey : "out:" + System.nanoTime();
+                String finalName = fileName;
+                SwingUtilities.invokeLater(() -> {
+                    fileTransferPanel.failTransfer(
+                            finalKey, targetRoom, dmPeer, finalName, "Failed: " + ex.getMessage());
+                    appendSystem("Encrypted file send failed: " + ex.getMessage());
+                });
+            }
+        });
+    }
+
+    private void pruneExpiredFileTransfers() {
+        List<FileTransferManager.ExpiredTransfer> expired = fileTransferManager.pruneExpired();
+        for (FileTransferManager.ExpiredTransfer notice : expired) {
+            fileTransferPanel.failTransfer(
+                    notice.key(),
+                    notice.roomId(),
+                    notice.from(),
+                    notice.fileName(),
+                    "Timed out after 60 s");
+            if (currentRoom.equals(notice.roomId())) {
+                appendSystem("File transfer '" + notice.fileName() + "' from '" + notice.from()
+                        + "' timed out after 60 s and was discarded.");
+            }
+        }
+    }
+
+    private void sendWhiteboardPayload(String roomId, WhiteboardCodec.Payload payload) {
+        if (decoyMode || client == null || !client.isConnected() || roomId == null || roomId.isEmpty()) {
+            return;
+        }
+        Collection<String> members = resolveRoomMembers(roomId);
+        if (session.resolveRecipientKeys(members).isEmpty()) {
+            return;
+        }
+        try {
+            Envelope env = session.encryptWhiteboard(roomId, payload, members);
+            client.sendEnvelope(env);
+        } catch (GeneralSecurityException | IOException ex) {
+            appendSystem("Whiteboard sync failed: " + ex.getMessage());
+        }
+    }
+
+    private void sendCodePadState(String roomId, CodePadCodec.CodePadState state) {
+        if (decoyMode || client == null || !client.isConnected() || roomId == null || roomId.isEmpty()) {
+            return;
+        }
+        Collection<String> members = resolveRoomMembers(roomId);
+        if (session.resolveRecipientKeys(members).isEmpty()) {
+            return;
+        }
+        try {
+            Envelope env = session.encryptCodePad(roomId, state, members);
+            client.sendEnvelope(env);
+        } catch (GeneralSecurityException | IOException ex) {
+            appendSystem("Code pad sync failed: " + ex.getMessage());
+        }
+    }
+
+    private Collection<String> resolveRoomMembers(String roomId) {
+        List<String> present = presenceByRoom.get(roomId);
+        if (present != null) {
+            return present;
+        }
+        return roomId.equals(currentRoom) ? currentRoomMembers : List.of();
+    }
+
     private void shutdownClientAndVault(boolean logout) {
         ephemeralManager.stopSwingTimer();
         ephemeralManager.wipeAll();
+        if (fileTimeoutTimer != null) {
+            fileTimeoutTimer.stop();
+        }
+        fileTransferManager.clear();
+        fileTransferPanel.clearAll();
+        whiteboardPanel.disposeResources();
+        codePadPanel.disposeResources();
         inspectorDialog.dispose();
         if (groupVaultDialog != null) {
             groupVaultDialog.dispose();
@@ -1374,6 +1646,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             } else {
                 client.disconnect();
             }
+        }
+        if (fileSendExecutor != null) {
+            fileSendExecutor.shutdownNow();
         }
         if (persistExecutor != null) {
             persistExecutor.shutdown();

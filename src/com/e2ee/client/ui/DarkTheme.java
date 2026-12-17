@@ -4,18 +4,23 @@ import javax.swing.AbstractButton;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JComponent;
+import javax.swing.JProgressBar;
+import javax.swing.JTabbedPane;
 import javax.swing.UIManager;
 import javax.swing.border.Border;
 import javax.swing.border.LineBorder;
 import javax.swing.plaf.BorderUIResource;
 import javax.swing.plaf.ColorUIResource;
+import javax.swing.plaf.basic.BasicTabbedPaneUI;
 import javax.swing.plaf.metal.DefaultMetalTheme;
 import javax.swing.plaf.metal.MetalButtonUI;
 import javax.swing.plaf.metal.MetalLookAndFeel;
 import java.awt.Color;
 import java.awt.Font;
+import java.awt.FontMetrics;
 import java.awt.Graphics;
 import java.awt.Insets;
+import java.awt.Rectangle;
 import java.beans.PropertyChangeEvent;
 import java.beans.PropertyChangeListener;
 
@@ -159,6 +164,28 @@ public final class DarkTheme {
         UIManager.put("Button.border", new BorderUIResource(createButtonBorder(
                 BTN_SECONDARY_BORDER, DEFAULT_BUTTON_PADDING)));
         UIManager.put("Button.font", UI_FONT_BOLD);
+
+        UIManager.put("TabbedPane.background", bgPanel);
+        UIManager.put("TabbedPane.foreground", fgPrimary);
+        UIManager.put("TabbedPane.selected", bgSurface);
+        UIManager.put("TabbedPane.contentAreaColor", bgPanel);
+        UIManager.put("TabbedPane.tabAreaBackground", bgPanel);
+        UIManager.put("TabbedPane.unselectedBackground", bgPrimary);
+        UIManager.put("TabbedPane.highlight", new ColorUIResource(BORDER));
+        UIManager.put("TabbedPane.light", new ColorUIResource(BORDER));
+        UIManager.put("TabbedPane.shadow", new ColorUIResource(BORDER));
+        UIManager.put("TabbedPane.darkShadow", bgPrimary);
+        UIManager.put("TabbedPane.focus", accent);
+        UIManager.put("TabbedPane.selectHighlight", accent);
+        UIManager.put("TabbedPane.contentBorderInsets", new Insets(1, 1, 1, 1));
+        UIManager.put("TabbedPane.font", UI_FONT_BOLD);
+
+        UIManager.put("ProgressBar.background", bgPrimary);
+        UIManager.put("ProgressBar.foreground", accent);
+        UIManager.put("ProgressBar.selectionBackground", fgPrimary);
+        UIManager.put("ProgressBar.selectionForeground", fgPrimary);
+        UIManager.put("ProgressBar.border", new LineBorder(BORDER, 1));
+        UIManager.put("ProgressBar.font", UI_FONT);
     }
 
     /**
@@ -253,6 +280,37 @@ public final class DarkTheme {
         }
     }
 
+    /**
+     * Styles a {@link JTabbedPane} with flat, high-contrast dark tabs so tab labels remain readable
+     * on Windows under MetalLookAndFeel.
+     */
+    public static void styleTabbedPane(JTabbedPane tabbedPane) {
+        if (tabbedPane == null) {
+            return;
+        }
+        tabbedPane.setUI(new FlatTabbedPaneUI());
+        tabbedPane.setOpaque(true);
+        tabbedPane.setBackground(BG_PANEL);
+        tabbedPane.setForeground(TEXT_PRIMARY);
+        tabbedPane.setFont(UI_FONT_BOLD);
+        tabbedPane.setFocusable(false);
+    }
+
+    /**
+     * Styles a {@link JProgressBar} for readable high-contrast dark-theme progress display.
+     */
+    public static void styleProgressBar(JProgressBar bar) {
+        if (bar == null) {
+            return;
+        }
+        bar.setOpaque(true);
+        bar.setBackground(BG_PRIMARY);
+        bar.setForeground(ACCENT);
+        bar.setBorder(BorderFactory.createLineBorder(BORDER, 1));
+        bar.setFont(UI_FONT);
+        bar.setStringPainted(true);
+    }
+
     private static final class FlatButtonUI extends MetalButtonUI {
         private final Color selectColor;
         private final Color disabledTextColor;
@@ -279,6 +337,90 @@ public final class DarkTheme {
         @Override
         protected Color getDisabledTextColor() {
             return disabledTextColor;
+        }
+    }
+
+    private static final class FlatTabbedPaneUI extends BasicTabbedPaneUI {
+
+        @Override
+        protected void installDefaults() {
+            super.installDefaults();
+            tabAreaInsets = new Insets(4, 4, 0, 4);
+            selectedTabPadInsets = new Insets(2, 2, 2, 2);
+            tabInsets = new Insets(6, 14, 6, 14);
+            contentBorderInsets = new Insets(1, 1, 1, 1);
+            highlight = BORDER;
+            lightHighlight = BORDER;
+            shadow = BORDER;
+            darkShadow = BORDER;
+            focus = ACCENT;
+        }
+
+        @Override
+        protected void paintTabArea(Graphics g, int tabPlacement, int selectedIndex) {
+            g.setColor(BG_PANEL);
+            g.fillRect(0, 0, tabPane.getWidth(), tabPane.getHeight());
+            super.paintTabArea(g, tabPlacement, selectedIndex);
+        }
+
+        @Override
+        protected void paintTabBackground(
+                Graphics g, int tabPlacement, int tabIndex, int x, int y, int w, int h, boolean isSelected) {
+            g.setColor(isSelected ? BG_SURFACE : BG_PRIMARY);
+            g.fillRect(x, y, w, h);
+            if (isSelected) {
+                g.setColor(ACCENT);
+                g.fillRect(x, y, w, 2);
+            }
+        }
+
+        @Override
+        protected void paintTabBorder(
+                Graphics g, int tabPlacement, int tabIndex, int x, int y, int w, int h, boolean isSelected) {
+            g.setColor(isSelected ? ACCENT : BORDER);
+            g.drawRect(x, y, w - 1, h - 1);
+        }
+
+        @Override
+        protected void paintText(
+                Graphics g,
+                int tabPlacement,
+                Font font,
+                FontMetrics metrics,
+                int tabIndex,
+                String title,
+                Rectangle textRect,
+                boolean isSelected) {
+            g.setFont(font);
+            boolean enabled = tabPane.isEnabled() && tabPane.isEnabledAt(tabIndex);
+            Color fg = !enabled ? BTN_DISABLED_FG : (isSelected ? Color.WHITE : BTN_SECONDARY_FG);
+            g.setColor(fg);
+            g.drawString(title, textRect.x, textRect.y + metrics.getAscent());
+        }
+
+        @Override
+        protected void paintFocusIndicator(
+                Graphics g, int tabPlacement, Rectangle[] rects, int tabIndex,
+                Rectangle iconRect, Rectangle textRect, boolean isSelected) {
+            // Flat dark tabs use the top accent bar rather than a dashed focus rectangle.
+        }
+
+        @Override
+        protected void paintContentBorder(Graphics g, int tabPlacement, int selectedIndex) {
+            int width = tabPane.getWidth();
+            int height = tabPane.getHeight();
+            Insets insets = tabPane.getInsets();
+            int x = insets.left;
+            int y = insets.top;
+            int w = width - insets.right - insets.left;
+            int h = height - insets.top - insets.bottom;
+            if (tabPlacement == JTabbedPane.TOP && tabPane.getTabCount() > 0) {
+                int tabAreaH = calculateTabAreaHeight(tabPlacement, runCount, maxTabHeight);
+                y += tabAreaH - 1;
+                h -= (tabAreaH - 1);
+            }
+            g.setColor(BORDER);
+            g.drawRect(x, y, Math.max(0, w - 1), Math.max(0, h - 1));
         }
     }
 }

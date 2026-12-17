@@ -3,6 +3,7 @@ package com.e2ee.client;
 import com.e2ee.client.store.AccountStorage;
 import com.e2ee.client.store.ContactStore;
 import com.e2ee.common.Envelope;
+import com.e2ee.common.FileTransferProtocol;
 import com.e2ee.crypto.Aes;
 import com.e2ee.crypto.EnvelopeCrypto;
 import com.e2ee.crypto.Fingerprint;
@@ -33,7 +34,8 @@ import java.util.function.LongSupplier;
 public final class E2eeSession {
 
     public sealed interface IncomingResult
-            permits PeerPinned, PeerAlreadyPinned, KeyChanged, TextMessage, KeyShareMessage, Dropped, Ignored {
+            permits PeerPinned, PeerAlreadyPinned, KeyChanged, TextMessage, KeyShareMessage,
+                    FileChunkMessage, WhiteboardMessage, CodePadMessage, Dropped, Ignored {
     }
 
     public record PeerPinned(String roomId, String userId, String displayName, boolean shouldReplyHello)
@@ -53,6 +55,21 @@ public final class E2eeSession {
 
     public record KeyShareMessage(
             String roomId, String from, GroupVault.KeySharePayload payload, long ts)
+            implements IncomingResult {
+    }
+
+    public record FileChunkMessage(
+            String roomId, String from, FileTransferProtocol.FileChunk chunk, long ts)
+            implements IncomingResult {
+    }
+
+    public record WhiteboardMessage(
+            String roomId, String from, WhiteboardCodec.Payload payload, long ts)
+            implements IncomingResult {
+    }
+
+    public record CodePadMessage(
+            String roomId, String from, CodePadCodec.CodePadState state, long ts)
             implements IncomingResult {
     }
 
@@ -338,6 +355,91 @@ public final class E2eeSession {
         }
     }
 
+    /**
+     * Encrypts one {@code file-chunk} envelope in a direct chat ({@code dm:...}) wrapped for the
+     * single direct-chat recipient.
+     */
+    public Envelope encryptFileChunk(
+            String roomId, String recipientId, FileTransferProtocol.FileChunk chunk)
+            throws GeneralSecurityException {
+        if (roomId == null || !roomId.startsWith("dm:")) {
+            throw new IllegalArgumentException("Encrypted file sharing is only allowed in direct chats");
+        }
+        if (recipientId == null || recipientId.equals(userId)) {
+            throw new IllegalArgumentException("File recipient must be a peer");
+        }
+        if (chunk == null) {
+            throw new IllegalArgumentException("File chunk must not be null");
+        }
+        if (keybook.isBlocked(recipientId)) {
+            throw new GeneralSecurityException("Recipient is blocked due to key change: " + recipientId);
+        }
+        Keybook.PeerKeys peer = keybook.getPeer(recipientId);
+        if (peer == null) {
+            throw new GeneralSecurityException("No pinned public key for recipient: " + recipientId);
+        }
+        byte[] encoded = FileTransferProtocol.encodeChunk(chunk);
+        try {
+            return EnvelopeCrypto.encryptForRecipients(
+                    encoded,
+                    "file-chunk",
+                    roomId,
+                    userId,
+                    clock.getAsLong(),
+                    0L,
+                    Map.of(recipientId, peer.rsaPublicKey()),
+                    ecdsaKeyPair.getPrivate());
+        } finally {
+            Aes.zero(encoded);
+        }
+    }
+
+    /**
+     * Encrypts a transient {@code whiteboard} payload for unblocked room recipients.
+     */
+    public Envelope encryptWhiteboard(
+            String roomId, WhiteboardCodec.Payload payload, Collection<String> memberIds)
+            throws GeneralSecurityException {
+        Map<String, PublicKey> recipients = resolveRecipientKeys(memberIds);
+        byte[] encoded = WhiteboardCodec.encode(payload);
+        try {
+            return EnvelopeCrypto.encryptForRecipients(
+                    encoded,
+                    "whiteboard",
+                    roomId,
+                    userId,
+                    clock.getAsLong(),
+                    0L,
+                    recipients,
+                    ecdsaKeyPair.getPrivate());
+        } finally {
+            Aes.zero(encoded);
+        }
+    }
+
+    /**
+     * Encrypts a transient {@code codepad} state payload for unblocked room recipients.
+     */
+    public Envelope encryptCodePad(
+            String roomId, CodePadCodec.CodePadState state, Collection<String> memberIds)
+            throws GeneralSecurityException {
+        Map<String, PublicKey> recipients = resolveRecipientKeys(memberIds);
+        byte[] encoded = CodePadCodec.encode(state);
+        try {
+            return EnvelopeCrypto.encryptForRecipients(
+                    encoded,
+                    "codepad",
+                    roomId,
+                    userId,
+                    clock.getAsLong(),
+                    0L,
+                    recipients,
+                    ecdsaKeyPair.getPrivate());
+        } finally {
+            Aes.zero(encoded);
+        }
+    }
+
     public void clearRoomHelloState(String roomId) {
         if (roomId == null) {
             return;
@@ -419,6 +521,63 @@ public final class E2eeSession {
                 return new KeyShareMessage(roomId, from, payload, envelope.getTs());
             } catch (IOException e) {
                 return new Dropped(roomId, from, "invalid-key-share");
+            } catch (GeneralSecurityException e) {
+                return new Dropped(roomId, from, "decrypt-failed");
+            } finally {
+                Aes.zero(plain);
+            }
+        }
+
+        if ("file-chunk".equals(envelope.getType())) {
+            if (roomId == null || !roomId.startsWith("dm:")) {
+                return new Dropped(roomId, from, "file-dm-only");
+            }
+            if (envelope.getWrappedKeys().size() != 1
+                    || !envelope.getWrappedKeys().containsKey(userId)) {
+                return new Dropped(roomId, from, "not-addressed-to-self");
+            }
+            byte[] plain = null;
+            try {
+                plain = EnvelopeCrypto.open(
+                        envelope, userId, rsaKeyPair.getPrivate(), sender.ecdsaPublicKey());
+                FileTransferProtocol.FileChunk chunk = FileTransferProtocol.decodeChunk(plain);
+                return new FileChunkMessage(roomId, from, chunk, envelope.getTs());
+            } catch (IOException e) {
+                return new Dropped(roomId, from, "invalid-file-chunk");
+            } catch (GeneralSecurityException e) {
+                return new Dropped(roomId, from, "decrypt-failed");
+            } finally {
+                Aes.zero(plain);
+            }
+        }
+
+        if ("whiteboard".equals(envelope.getType())) {
+            byte[] plain = null;
+            try {
+                plain = EnvelopeCrypto.open(
+                        envelope, userId, rsaKeyPair.getPrivate(), sender.ecdsaPublicKey());
+                WhiteboardCodec.Payload payload = WhiteboardCodec.decodeOrNull(plain);
+                if (payload == null) {
+                    return new Dropped(roomId, from, "invalid-whiteboard");
+                }
+                return new WhiteboardMessage(roomId, from, payload, envelope.getTs());
+            } catch (GeneralSecurityException e) {
+                return new Dropped(roomId, from, "decrypt-failed");
+            } finally {
+                Aes.zero(plain);
+            }
+        }
+
+        if ("codepad".equals(envelope.getType())) {
+            byte[] plain = null;
+            try {
+                plain = EnvelopeCrypto.open(
+                        envelope, userId, rsaKeyPair.getPrivate(), sender.ecdsaPublicKey());
+                CodePadCodec.CodePadState state = CodePadCodec.decodeOrNull(plain);
+                if (state == null) {
+                    return new Dropped(roomId, from, "invalid-codepad");
+                }
+                return new CodePadMessage(roomId, from, state, envelope.getTs());
             } catch (GeneralSecurityException e) {
                 return new Dropped(roomId, from, "decrypt-failed");
             } finally {
