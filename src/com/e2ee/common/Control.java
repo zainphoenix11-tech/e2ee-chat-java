@@ -22,6 +22,21 @@ public final class Control {
     public static final String OP_PRESENCE = "PRESENCE";
     public static final String OP_ERROR = "ERROR";
 
+    public static final String OP_REGISTER = "REGISTER";
+    public static final String OP_LOGIN = "LOGIN";
+    public static final String OP_AUTH = "AUTH";
+    public static final String OP_LOGOUT = "LOGOUT";
+    public static final String OP_LOOKUP_KEYS = "LOOKUP_KEYS";
+    public static final String OP_REPLACE_KEYS = "REPLACE_KEYS";
+
+    public static final String OP_REGISTER_OK = "REGISTER_OK";
+    public static final String OP_LOGIN_OK = "LOGIN_OK";
+    public static final String OP_AUTH_OK = "AUTH_OK";
+    public static final String OP_LOGOUT_OK = "LOGOUT_OK";
+    public static final String OP_LOOKUP_KEYS_OK = "LOOKUP_KEYS_OK";
+    public static final String OP_REPLACE_KEYS_OK = "REPLACE_KEYS_OK";
+    public static final String OP_AUTH_ERR = "AUTH_ERR";
+
     private static final int MAX_OP_LENGTH = 64;
     private static final int MAX_KEY_LENGTH = 64;
     private static final int MAX_VALUE_LENGTH = 16384;
@@ -144,6 +159,130 @@ public final class Control {
             map.put("roomId", roomId);
         }
         return new Control(OP_ERROR, map);
+    }
+
+    public static Control register(
+            String reqId,
+            String username,
+            String loginSecret,
+            String rsaPublicKeyB64,
+            String ecdsaPublicKeyB64) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("username", username);
+        map.put("loginSecret", loginSecret);
+        map.put("rsaPublicKey", rsaPublicKeyB64);
+        map.put("ecdsaPublicKey", ecdsaPublicKeyB64);
+        return new Control(OP_REGISTER, map);
+    }
+
+    public static Control login(String reqId, String username, String loginSecret) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("username", username);
+        map.put("loginSecret", loginSecret);
+        return new Control(OP_LOGIN, map);
+    }
+
+    public static Control auth(String reqId, String token) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("token", token);
+        return new Control(OP_AUTH, map);
+    }
+
+    public static Control logout(String reqId, String token) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        putIfPresent(map, "token", token);
+        return new Control(OP_LOGOUT, map);
+    }
+
+    public static Control lookupKeys(String reqId, String username) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("username", username);
+        return new Control(OP_LOOKUP_KEYS, map);
+    }
+
+    public static Control replaceKeys(
+            String reqId, String rsaPublicKeyB64, String ecdsaPublicKeyB64) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("rsaPublicKey", rsaPublicKeyB64);
+        map.put("ecdsaPublicKey", ecdsaPublicKeyB64);
+        return new Control(OP_REPLACE_KEYS, map);
+    }
+
+    public static Control registerOk(String reqId, String username, String token, long expiresAt) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("username", username);
+        map.put("token", token);
+        map.put("expiresAt", String.valueOf(expiresAt));
+        return new Control(OP_REGISTER_OK, map);
+    }
+
+    public static Control loginOk(
+            String reqId,
+            String username,
+            String token,
+            long expiresAt,
+            String rsaPublicKeyB64,
+            String ecdsaPublicKeyB64) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("username", username);
+        map.put("token", token);
+        map.put("expiresAt", String.valueOf(expiresAt));
+        map.put("rsaPublicKey", rsaPublicKeyB64);
+        map.put("ecdsaPublicKey", ecdsaPublicKeyB64);
+        return new Control(OP_LOGIN_OK, map);
+    }
+
+    public static Control authOk(String reqId, String username) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("username", username);
+        return new Control(OP_AUTH_OK, map);
+    }
+
+    public static Control logoutOk(String reqId) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        return new Control(OP_LOGOUT_OK, map);
+    }
+
+    public static Control lookupKeysOk(
+            String reqId, String username, String rsaPublicKeyB64, String ecdsaPublicKeyB64) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("username", username);
+        map.put("rsaPublicKey", rsaPublicKeyB64);
+        map.put("ecdsaPublicKey", ecdsaPublicKeyB64);
+        return new Control(OP_LOOKUP_KEYS_OK, map);
+    }
+
+    public static Control replaceKeysOk(String reqId, String username) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("username", username);
+        return new Control(OP_REPLACE_KEYS_OK, map);
+    }
+
+    public static Control authErr(String reqId, String op, String reason, String message) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        putIfPresent(map, "op", op);
+        map.put("reason", reason);
+        putIfPresent(map, "message", message);
+        return new Control(OP_AUTH_ERR, map);
+    }
+
+    private static void putIfPresent(Map<String, String> map, String key, String value) {
+        if (value != null && !value.isBlank()) {
+            map.put(key, value);
+        }
     }
 
     public List<String> getPresenceUsers() {

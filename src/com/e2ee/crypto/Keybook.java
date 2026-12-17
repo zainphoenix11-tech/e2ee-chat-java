@@ -297,6 +297,32 @@ public final class Keybook {
         verifiedFingerprints.remove(userId);
     }
 
+    public synchronized Map<String, String> exportVerifiedFingerprints() {
+        return Collections.unmodifiableMap(new LinkedHashMap<>(verifiedFingerprints));
+    }
+
+    public synchronized void restoreState(
+            List<PeerKeys> peers, Map<String, String> verified) {
+        pinnedPeers.clear();
+        pendingKeyChanges.clear();
+        blockedPeers.clear();
+        verifiedFingerprints.clear();
+        if (peers != null) {
+            for (PeerKeys peer : peers) {
+                if (peer != null && peer.userId() != null) {
+                    pinnedPeers.put(peer.userId(), peer);
+                }
+            }
+        }
+        if (verified != null) {
+            for (Map.Entry<String, String> entry : verified.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null && !entry.getValue().isBlank()) {
+                    verifiedFingerprints.put(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+    }
+
     public synchronized Map<String, PeerKeys> snapshotPeers() {
         return Collections.unmodifiableMap(new LinkedHashMap<>(pinnedPeers));
     }

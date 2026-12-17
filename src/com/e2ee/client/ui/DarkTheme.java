@@ -58,6 +58,14 @@ public final class DarkTheme {
         UIManager.put("TextField.border", new LineBorder(BORDER, 1));
         UIManager.put("TextField.font", UI_FONT);
 
+        UIManager.put("PasswordField.background", bgSurface);
+        UIManager.put("PasswordField.foreground", fgPrimary);
+        UIManager.put("PasswordField.caretForeground", fgPrimary);
+        UIManager.put("PasswordField.selectionBackground", accent);
+        UIManager.put("PasswordField.selectionForeground", fgPrimary);
+        UIManager.put("PasswordField.border", new LineBorder(BORDER, 1));
+        UIManager.put("PasswordField.font", UI_FONT);
+
         UIManager.put("TextArea.background", bgPrimary);
         UIManager.put("TextArea.foreground", fgPrimary);
         UIManager.put("TextArea.caretForeground", fgPrimary);

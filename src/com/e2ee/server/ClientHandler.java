@@ -7,11 +7,15 @@ import com.e2ee.common.FrameIO;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 
 /**
  * Per-connection relay handler running on the server's {@code ExecutorService}.
- * Inspects only control frames and envelope routing headers; forwards raw envelope bytes unchanged.
+ * When account authentication is enabled, requires {@code AUTH} within 5 seconds before any
+ * room join or envelope relay, enforces single active connection per account, and drops frames
+ * whose {@code from} does not match the authenticated username.
  */
 public final class ClientHandler implements Runnable {
 
@@ -20,9 +24,12 @@ public final class ClientHandler implements Runnable {
     private final RoomRegistry registry;
     private final ChatServer server;
     private final Object writeLock = new Object();
+    private final String clientIp;
 
     private OutputStream out;
     private volatile String displayName;
+    private volatile String authenticatedUsername;
+    private volatile String currentToken;
     private volatile boolean closed;
 
     public ClientHandler(long connectionId, Socket socket, RoomRegistry registry, ChatServer server) {
@@ -31,10 +38,16 @@ public final class ClientHandler implements Runnable {
         this.registry = registry;
         this.server = server;
         this.displayName = "client-" + connectionId;
+        InetAddress addr = socket.getInetAddress();
+        this.clientIp = addr == null ? "unknown" : addr.getHostAddress();
     }
 
     public String getDisplayName() {
         return displayName;
+    }
+
+    public String getAuthenticatedUsername() {
+        return authenticatedUsername;
     }
 
     @Override
@@ -45,10 +58,28 @@ public final class ClientHandler implements Runnable {
                 this.out = socket.getOutputStream();
             }
 
+            long authDeadlineMs = server.isAuthRequired()
+                    ? server.getClock().getAsLong() + server.getAuthTimeoutMs()
+                    : 0L;
+
             while (!closed) {
+                if (server.isAuthRequired() && authenticatedUsername == null) {
+                    long remaining = authDeadlineMs - server.getClock().getAsLong();
+                    if (remaining <= 0) {
+                        sendRawFrame(Control.error("auth-timeout", null).toPayload());
+                        break;
+                    }
+                    socket.setSoTimeout((int) Math.min(Integer.MAX_VALUE, remaining));
+                } else {
+                    socket.setSoTimeout(0);
+                }
+
                 byte[] payload;
                 try {
                     payload = FrameIO.readFrame(in);
+                } catch (SocketTimeoutException timeout) {
+                    sendRawFrame(Control.error("auth-timeout", null).toPayload());
+                    break;
                 } catch (IOException e) {
                     // Oversize frame, malformed length, or stream closed: drop connection cleanly.
                     break;
@@ -75,14 +106,21 @@ public final class ClientHandler implements Runnable {
         if (kind == FrameIO.FRAME_CONTROL) {
             handleControl(payload);
         } else if (kind == FrameIO.FRAME_ENVELOPE) {
+            if (server.isAuthRequired() && authenticatedUsername == null) {
+                sendRawFrame(Control.error("auth-required", null).toPayload());
+                return;
+            }
             Envelope.RoutingHeader header = Envelope.parseRoutingHeader(payload);
             if (header == null) {
                 // Invalid envelope header: drop silently.
                 return;
             }
+            if (server.isAuthRequired() && !authenticatedUsername.equals(header.from())) {
+                // Drop spoofed 'from' frames silently without forwarding.
+                return;
+            }
             registry.forwardEnvelope(this, header.roomId(), payload);
         }
-        // Unknown frame kind: drop silently.
     }
 
     private void handleControl(byte[] payload) {
@@ -90,16 +128,54 @@ public final class ClientHandler implements Runnable {
         try {
             control = Control.fromPayload(payload);
         } catch (IOException e) {
-            // Malformed control frame: drop silently.
             return;
         }
 
         String op = control.getOp();
+        if (server.isAuthRequired()) {
+            switch (op) {
+                case Control.OP_REGISTER -> {
+                    handleRegister(control);
+                    return;
+                }
+                case Control.OP_LOGIN -> {
+                    handleLogin(control);
+                    return;
+                }
+                case Control.OP_AUTH -> {
+                    handleAuth(control);
+                    return;
+                }
+                case Control.OP_LOGOUT -> {
+                    handleLogout(control);
+                    return;
+                }
+                default -> {
+                    if (authenticatedUsername == null) {
+                        sendRawFrame(Control.error("auth-required", control.get("roomId")).toPayload());
+                        return;
+                    }
+                }
+            }
+            if (Control.OP_LOOKUP_KEYS.equals(op)) {
+                handleLookupKeys(control);
+                return;
+            }
+            if (Control.OP_REPLACE_KEYS.equals(op)) {
+                handleReplaceKeys(control);
+                return;
+            }
+        }
+
         if (Control.OP_JOIN.equals(op)) {
             String roomId = control.get("roomId");
-            String name = control.get("name");
-            if (Envelope.isValidIdentifier(name)) {
-                this.displayName = name;
+            if (server.isAuthRequired()) {
+                this.displayName = authenticatedUsername;
+            } else {
+                String name = control.get("name");
+                if (Envelope.isValidIdentifier(name)) {
+                    this.displayName = name;
+                }
             }
             RoomRegistry.JoinStatus status = registry.join(this, roomId);
             switch (status) {
@@ -114,6 +190,157 @@ public final class ClientHandler implements Runnable {
             if (Envelope.isValidRoomId(roomId)) {
                 registry.leave(this, roomId);
             }
+        }
+    }
+
+    private void handleRegister(Control control) {
+        String reqId = control.get("reqId");
+        String username = control.get("username");
+        String loginSecret = control.get("loginSecret");
+        String rsaPub = control.get("rsaPublicKey");
+        String ecdsaPub = control.get("ecdsaPublicKey");
+
+        if (!AccountStore.isValidUsername(username)) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_REGISTER, "invalid-username",
+                    "Username must be 3-32 letters, numbers, or underscores.").toPayload());
+            return;
+        }
+        if (AccountStore.decodeLoginSecret(loginSecret) == null) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_REGISTER, "invalid-secret",
+                    "Invalid login secret format.").toPayload());
+            return;
+        }
+        if (!AccountStore.isValidPublicKeyB64(rsaPub) || !AccountStore.isValidPublicKeyB64(ecdsaPub)) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_REGISTER, "invalid-keys",
+                    "Invalid public key payload.").toPayload());
+            return;
+        }
+
+        try {
+            server.getAccountStore().createAccount(
+                    username, loginSecret, rsaPub, ecdsaPub, server.getClock().getAsLong());
+            SessionStore.IssuedSession session = server.getSessionStore().createSession(username);
+            sendRawFrame(Control.registerOk(
+                    reqId, session.username(), session.token(), session.expiresAtMs()).toPayload());
+        } catch (AccountStore.AccountExistsException e) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_REGISTER, "username-taken",
+                    "Username is already registered.").toPayload());
+        } catch (IOException e) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_REGISTER, "server-error",
+                    "Failed to persist account.").toPayload());
+        }
+    }
+
+    private void handleLogin(Control control) {
+        String reqId = control.get("reqId");
+        String username = control.get("username");
+        String loginSecret = control.get("loginSecret");
+
+        if (!AccountStore.isValidUsername(username)) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_LOGIN, "invalid-credentials",
+                    "Invalid username or password.").toPayload());
+            return;
+        }
+
+        AuthRateLimiter.Decision decision =
+                server.getRateLimiter().checkLoginAllowed(username, clientIp);
+        if (!decision.allowed()) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_LOGIN, "rate-limited",
+                    "Too many failed login attempts. Try again later.").toPayload());
+            return;
+        }
+
+        AccountStore.PublicKeys verified =
+                server.getAccountStore().verifyLogin(username, loginSecret);
+        if (verified == null) {
+            server.getRateLimiter().recordLoginFailure(username, clientIp);
+            sendRawFrame(Control.authErr(reqId, Control.OP_LOGIN, "invalid-credentials",
+                    "Invalid username or password.").toPayload());
+            return;
+        }
+
+        server.getRateLimiter().resetLoginFailures(username, clientIp);
+        SessionStore.IssuedSession session = server.getSessionStore().createSession(verified.username());
+        sendRawFrame(Control.loginOk(
+                reqId,
+                verified.username(),
+                session.token(),
+                session.expiresAtMs(),
+                verified.rsaPublicKeyB64(),
+                verified.ecdsaPublicKeyB64()).toPayload());
+    }
+
+    private void handleAuth(Control control) {
+        String reqId = control.get("reqId");
+        String token = control.get("token");
+        SessionStore.SessionInfo session = server.getSessionStore().validateToken(token);
+        if (session == null) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_AUTH, "invalid-token",
+                    "Invalid or expired session token.").toPayload());
+            sendRawFrame(Control.error("invalid-token", null).toPayload());
+            close();
+            return;
+        }
+
+        this.authenticatedUsername = session.username();
+        this.displayName = session.username();
+        this.currentToken = token;
+        server.registerActiveConnection(session.username(), this);
+        sendRawFrame(Control.authOk(reqId, session.username()).toPayload());
+    }
+
+    private void handleLogout(Control control) {
+        String reqId = control.get("reqId");
+        String token = control.get("token");
+        if (token == null || token.isBlank()) {
+            token = this.currentToken;
+        }
+        if (token != null && !token.isBlank()) {
+            server.getSessionStore().revokeToken(token);
+        }
+        sendRawFrame(Control.logoutOk(reqId).toPayload());
+        close();
+    }
+
+    private void handleLookupKeys(Control control) {
+        String reqId = control.get("reqId");
+        String targetUser = control.get("username");
+        if (!AccountStore.isValidUsername(targetUser)) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_LOOKUP_KEYS, "not-found",
+                    "User not found.").toPayload());
+            return;
+        }
+        AccountStore.PublicKeys keys = server.getAccountStore().getPublicKeys(targetUser);
+        if (keys == null) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_LOOKUP_KEYS, "not-found",
+                    "User not found.").toPayload());
+            return;
+        }
+        sendRawFrame(Control.lookupKeysOk(
+                reqId, keys.username(), keys.rsaPublicKeyB64(), keys.ecdsaPublicKeyB64()).toPayload());
+    }
+
+    private void handleReplaceKeys(Control control) {
+        String reqId = control.get("reqId");
+        String rsaPub = control.get("rsaPublicKey");
+        String ecdsaPub = control.get("ecdsaPublicKey");
+        if (!AccountStore.isValidPublicKeyB64(rsaPub) || !AccountStore.isValidPublicKeyB64(ecdsaPub)) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_REPLACE_KEYS, "invalid-keys",
+                    "Invalid public keys.").toPayload());
+            return;
+        }
+        try {
+            boolean updated = server.getAccountStore().replacePublicKeys(
+                    authenticatedUsername, rsaPub, ecdsaPub);
+            if (!updated) {
+                sendRawFrame(Control.authErr(reqId, Control.OP_REPLACE_KEYS, "not-found",
+                        "Account not found.").toPayload());
+                return;
+            }
+            sendRawFrame(Control.replaceKeysOk(reqId, authenticatedUsername).toPayload());
+        } catch (IOException e) {
+            sendRawFrame(Control.authErr(reqId, Control.OP_REPLACE_KEYS, "server-error",
+                    "Failed to update keys.").toPayload());
         }
     }
 

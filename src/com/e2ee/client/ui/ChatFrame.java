@@ -3,11 +3,13 @@ package com.e2ee.client.ui;
 import com.e2ee.client.ChatClient;
 import com.e2ee.client.ChatClientListener;
 import com.e2ee.client.E2eeSession;
+import com.e2ee.client.store.AccountStorage;
 import com.e2ee.common.Control;
 import com.e2ee.common.Envelope;
 import com.e2ee.crypto.Fingerprint;
 import com.e2ee.crypto.Keybook;
 
+import javax.crypto.SecretKey;
 import javax.swing.BorderFactory;
 import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
@@ -36,10 +38,13 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * End-to-End Encrypted chat window (Phase J2).
@@ -56,6 +61,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
 
     private final ChatClient client;
     private final E2eeSession session;
+    private final AccountStorage accountStorage;
+    private final SecretKey vaultKey;
+    private final Map<String, List<AccountStorage.StoredMessage>> roomHistories = new LinkedHashMap<>();
+    private final ExecutorService persistExecutor;
     private final Set<String> currentRoomMembers = new LinkedHashSet<>();
     private volatile String currentRoom;
 
@@ -73,9 +82,34 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final KeyChangeBanner keyChangeBanner;
 
     public ChatFrame(ChatClient client, String initialRoom) {
+        this(client, initialRoom, null, null);
+    }
+
+    public ChatFrame(
+            ChatClient client,
+            String initialRoom,
+            AccountStorage accountStorage,
+            AccountStorage.UnlockedAccount unlocked) {
         super("E2EE Chat - " + client.getDisplayName());
         this.client = client;
-        this.session = new E2eeSession(client.getDisplayName());
+        this.accountStorage = accountStorage;
+        this.vaultKey = unlocked != null ? unlocked.vaultKey() : null;
+        this.session = unlocked != null
+                ? new E2eeSession(unlocked)
+                : new E2eeSession(client.getDisplayName());
+        if (unlocked != null) {
+            for (Map.Entry<String, List<AccountStorage.StoredMessage>> entry
+                    : unlocked.roomHistories().entrySet()) {
+                this.roomHistories.put(entry.getKey(), new ArrayList<>(entry.getValue()));
+            }
+        }
+        this.persistExecutor = accountStorage != null
+                ? Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "e2ee-vault-persist");
+                    t.setDaemon(true);
+                    return t;
+                })
+                : null;
         this.currentRoom = initialRoom;
         this.inspectorDialog = new ServerInspectorDialog(this);
         this.keyChangeBanner = new KeyChangeBanner(new KeyChangeBanner.Actions() {
@@ -98,6 +132,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
         setMinimumSize(new Dimension(900, 580));
         buildUi();
+        renderHistoryForRoom(initialRoom);
         refreshSecurityUi();
         pack();
         setLocationRelativeTo(null);
@@ -105,8 +140,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosing(WindowEvent e) {
-                inspectorDialog.dispose();
-                client.disconnect();
+                shutdownClientAndVault(true);
             }
         });
 
@@ -162,13 +196,16 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             inspectorDialog.setVisible(true);
             inspectorDialog.toFront();
         });
-        JButton disconnectBtn = new JButton("Disconnect");
+        JButton disconnectBtn = new JButton(accountStorage != null ? "Log Out" : "Disconnect");
         disconnectBtn.setForeground(DarkTheme.DANGER);
         disconnectBtn.addActionListener(e -> {
-            inspectorDialog.dispose();
-            client.disconnect();
+            shutdownClientAndVault(accountStorage != null);
             dispose();
-            new ConnectFrame().setVisible(true);
+            if (accountStorage != null) {
+                new LoginFrame(client.getHost(), String.valueOf(client.getPort()), currentRoom).setVisible(true);
+            } else {
+                new ConnectFrame().setVisible(true);
+            }
         });
         rightHeader.add(new JLabel("Room:"));
         rightHeader.add(switchRoomField);
@@ -256,6 +293,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         session.clearRoomHelloState(oldRoom);
         roomLabel.setText("User: " + client.getDisplayName() + "   |   Room: " + currentRoom);
         membersModel.clear();
+        transcriptArea.setText("");
+        renderHistoryForRoom(nextRoom);
         refreshSecurityUi();
         appendSystem("Switching from room '" + oldRoom + "' to '" + nextRoom + "'");
         try {
@@ -292,6 +331,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             client.sendEnvelope(env);
             messageField.setText("");
             appendChat(env.getTs(), client.getDisplayName() + " (you)", trimmed);
+            persistMessage(currentRoom, new AccountStorage.StoredMessage(
+                    session.getUserId(), trimmed, env.getTs(), true, env.getExpiresAt()));
             if (!blockedInRoom.isEmpty()) {
                 appendSystem("Note: excluded blocked peer(s) from encryption: "
                         + String.join(", ", blockedInRoom));
@@ -413,6 +454,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                     public void onMarkVerified(String id) {
                         if (session.markPeerVerified(id)) {
                             appendSystem("Verified safety fingerprint for '" + id + "'.");
+                            persistTrustState();
                             refreshSecurityUi();
                         }
                     }
@@ -433,6 +475,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private void handleAcceptNewKey(String peerId) {
         if (session.acceptKeyChange(peerId)) {
             appendSystem("Accepted new public keys for '" + peerId + "' (verified badge reset).");
+            persistTrustState();
             refreshSecurityUi();
             if (client.isConnected() && currentRoomMembers.contains(peerId)) {
                 sendHelloForRoom(currentRoom);
@@ -443,6 +486,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private void handleKeepOldKey(String peerId) {
         if (session.keepOldKey(peerId)) {
             appendSystem("Kept old trusted public keys for '" + peerId + "'; peer unblocked.");
+            persistTrustState();
             refreshSecurityUi();
         }
     }
@@ -498,7 +542,14 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             } else if (Control.OP_ERROR.equals(op)) {
                 String reason = control.get("reason");
                 String roomId = control.get("roomId");
-                appendSystem("Server error (" + reason + (roomId != null ? " in " + roomId : "") + ")");
+                if ("replaced".equals(reason)) {
+                    sendButton.setEnabled(false);
+                    statusLabel.setText("Replaced by new login");
+                    statusLabel.setForeground(DarkTheme.DANGER);
+                    appendSystem("SESSION REPLACED: Another connection logged into this account.");
+                } else {
+                    appendSystem("Server error (" + reason + (roomId != null ? " in " + roomId : "") + ")");
+                }
             }
         });
     }
@@ -516,6 +567,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 if (!membersModel.contains(pinned.userId())) {
                     membersModel.addElement(pinned.userId());
                 }
+                persistTrustState();
+                persistReplayCache();
                 refreshSecurityUi();
                 appendSystem("Pinned E2EE public keys for '" + pinned.userId() + "'");
                 if (pinned.shouldReplyHello()) {
@@ -523,16 +576,21 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 }
             } else if (result instanceof E2eeSession.PeerAlreadyPinned existing) {
                 currentRoomMembers.add(existing.userId());
+                persistReplayCache();
                 refreshSecurityUi();
                 if (existing.shouldReplyHello()) {
                     sendHelloForRoom(existing.roomId());
                 }
             } else if (result instanceof E2eeSession.KeyChanged changed) {
+                persistReplayCache();
                 refreshSecurityUi();
                 appendSystem("SECURITY WARNING: '" + changed.event().userId()
                         + "' announced different public keys! Peer is now BLOCKED.");
             } else if (result instanceof E2eeSession.TextMessage msg) {
                 appendChat(msg.ts(), msg.from(), msg.text());
+                persistMessage(msg.roomId(), new AccountStorage.StoredMessage(
+                        msg.from(), msg.text(), msg.ts(), false, msg.expiresAt()));
+                persistReplayCache();
             } else if (result instanceof E2eeSession.Dropped dropped) {
                 appendSystem("Dropped " + envelope.getType() + " from '" + dropped.from()
                         + "' (" + dropped.reason() + ")");
@@ -560,6 +618,80 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         String time = TIME_FMT.format(Instant.now());
         transcriptArea.append("[" + time + "] * " + text + "\n");
         transcriptArea.setCaretPosition(transcriptArea.getDocument().getLength());
+    }
+
+    private void renderHistoryForRoom(String roomId) {
+        List<AccountStorage.StoredMessage> history = roomHistories.get(roomId);
+        if (history == null || history.isEmpty()) {
+            return;
+        }
+        appendSystem("Restored " + history.size() + " encrypted message(s) from local vault:");
+        for (AccountStorage.StoredMessage msg : history) {
+            String label = msg.own() ? msg.from() + " (you)" : msg.from();
+            appendChat(msg.ts(), label, msg.text());
+        }
+    }
+
+    private void persistMessage(String roomId, AccountStorage.StoredMessage msg) {
+        if (accountStorage == null || vaultKey == null || msg.expiresAt() != 0L) {
+            return;
+        }
+        List<AccountStorage.StoredMessage> list =
+                roomHistories.computeIfAbsent(roomId, k -> new ArrayList<>());
+        list.add(msg);
+        if (list.size() > AccountStorage.MAX_HISTORY_PER_ROOM) {
+            list.remove(0);
+        }
+        List<AccountStorage.StoredMessage> snapshot = List.copyOf(list);
+        persistExecutor.execute(() -> {
+            try {
+                accountStorage.saveRoomHistory(vaultKey, roomId, snapshot);
+            } catch (IOException | GeneralSecurityException ignored) {
+                // Best-effort vault persistence.
+            }
+        });
+    }
+
+    private void persistTrustState() {
+        if (accountStorage == null || vaultKey == null) {
+            return;
+        }
+        List<Keybook.PeerKeys> peers = new ArrayList<>(session.getKeybook().snapshotPeers().values());
+        Map<String, String> verified = session.getKeybook().exportVerifiedFingerprints();
+        persistExecutor.execute(() -> {
+            try {
+                accountStorage.savePinnedPeers(vaultKey, peers);
+                accountStorage.saveVerifiedFingerprints(vaultKey, verified);
+            } catch (IOException | GeneralSecurityException ignored) {
+                // Best-effort vault persistence.
+            }
+        });
+    }
+
+    private void persistReplayCache() {
+        if (accountStorage == null || vaultKey == null) {
+            return;
+        }
+        List<byte[]> sigs = session.getReplayCache().exportSignatures();
+        persistExecutor.execute(() -> {
+            try {
+                accountStorage.saveReplayCache(vaultKey, sigs);
+            } catch (IOException | GeneralSecurityException ignored) {
+                // Best-effort vault persistence.
+            }
+        });
+    }
+
+    private void shutdownClientAndVault(boolean logout) {
+        inspectorDialog.dispose();
+        if (logout) {
+            client.logoutAndDisconnect();
+        } else {
+            client.disconnect();
+        }
+        if (persistExecutor != null) {
+            persistExecutor.shutdown();
+        }
     }
 
     private final class MemberCellRenderer extends DefaultListCellRenderer {

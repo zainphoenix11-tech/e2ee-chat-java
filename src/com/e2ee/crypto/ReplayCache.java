@@ -1,9 +1,11 @@
 package com.e2ee.crypto;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -68,5 +70,24 @@ public final class ReplayCache {
     public synchronized void clear() {
         order.clear();
         seen.clear();
+    }
+
+    public synchronized List<byte[]> exportSignatures() {
+        Base64.Decoder decoder = Base64.getDecoder();
+        List<byte[]> out = new ArrayList<>(order.size());
+        for (String b64 : order) {
+            out.add(decoder.decode(b64));
+        }
+        return out;
+    }
+
+    public synchronized void restoreSignatures(List<byte[]> signatures) {
+        clear();
+        if (signatures == null) {
+            return;
+        }
+        for (byte[] sig : signatures) {
+            markSeen(sig);
+        }
     }
 }

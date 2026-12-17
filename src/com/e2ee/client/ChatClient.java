@@ -33,6 +33,7 @@ public final class ChatClient implements Closeable {
     private final Set<String> joinedRooms = ConcurrentHashMap.newKeySet();
     private final Object writeLock = new Object();
 
+    private volatile String authToken;
     private volatile boolean running;
     private volatile boolean connected;
     private volatile boolean autoReconnect = true;
@@ -42,6 +43,11 @@ public final class ChatClient implements Closeable {
 
     public ChatClient(String host, int port, String displayName) {
         this(host, port, displayName, DEFAULT_RECONNECT_BACKOFF_MS);
+    }
+
+    public ChatClient(String host, int port, String displayName, String authToken) {
+        this(host, port, displayName, DEFAULT_RECONNECT_BACKOFF_MS);
+        this.authToken = authToken;
     }
 
     public ChatClient(String host, int port, String displayName, long[] reconnectBackoffMs) {
@@ -81,6 +87,26 @@ public final class ChatClient implements Closeable {
 
     public void setAutoReconnect(boolean autoReconnect) {
         this.autoReconnect = autoReconnect;
+    }
+
+    public String getAuthToken() {
+        return authToken;
+    }
+
+    public void setAuthToken(String authToken) {
+        this.authToken = authToken;
+    }
+
+    public void logoutAndDisconnect() {
+        String token = this.authToken;
+        if (connected && token != null && !token.isBlank()) {
+            try {
+                sendControl(Control.logout(null, token));
+            } catch (IOException ignored) {
+                // Best-effort logout before closing socket.
+            }
+        }
+        disconnect();
     }
 
     public void addListener(ChatClientListener listener) {
@@ -178,11 +204,16 @@ public final class ChatClient implements Closeable {
                 }
 
                 attempt = 0;
+                InputStream in = s.getInputStream();
+                if (authToken != null && !authToken.isBlank()) {
+                    if (!performSocketAuth(in)) {
+                        break;
+                    }
+                }
                 // Rejoin tracked rooms before notifying listeners so initial hellos never precede JOIN.
                 rejoinTrackedRooms();
                 notifyConnected();
 
-                InputStream in = s.getInputStream();
                 while (running) {
                     byte[] payload = FrameIO.readFrame(in);
                     if (payload == null) {
@@ -223,6 +254,26 @@ public final class ChatClient implements Closeable {
         }
     }
 
+    private boolean performSocketAuth(InputStream in) throws IOException {
+        sendControl(Control.auth(null, authToken));
+        byte[] payload = FrameIO.readFrame(in);
+        if (payload == null) {
+            throw new IOException("Server closed connection during AUTH");
+        }
+        Control resp = Control.fromPayload(payload);
+        if (Control.OP_AUTH_OK.equals(resp.getOp())) {
+            return true;
+        }
+        autoReconnect = false;
+        running = false;
+        for (ChatClientListener listener : listeners) {
+            listener.onControl(resp);
+        }
+        String errMsg = resp.get("message") != null ? resp.get("message") : resp.get("reason");
+        notifyError("Authentication failed: " + errMsg);
+        return false;
+    }
+
     private void rejoinTrackedRooms() {
         for (String roomId : joinedRooms) {
             try {
@@ -241,6 +292,11 @@ public final class ChatClient implements Closeable {
         if (kind == FrameIO.FRAME_CONTROL) {
             try {
                 Control control = Control.fromPayload(payload);
+                if (Control.OP_ERROR.equals(control.getOp())
+                        && "replaced".equals(control.get("reason"))) {
+                    autoReconnect = false;
+                    running = false;
+                }
                 for (ChatClientListener listener : listeners) {
                     listener.onControl(control);
                 }

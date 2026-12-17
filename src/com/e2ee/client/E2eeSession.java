@@ -1,5 +1,6 @@
 package com.e2ee.client;
 
+import com.e2ee.client.store.AccountStorage;
 import com.e2ee.common.Envelope;
 import com.e2ee.crypto.EnvelopeCrypto;
 import com.e2ee.crypto.Fingerprint;
@@ -60,6 +61,12 @@ public final class E2eeSession {
 
     public E2eeSession(String userId) {
         this(userId, userId, Rsa.generateKeyPair(), Signing.generateKeyPair());
+    }
+
+    public E2eeSession(AccountStorage.UnlockedAccount account) {
+        this(account.username(), account.username(), account.rsaKeyPair(), account.ecdsaKeyPair());
+        keybook.restoreState(account.pinnedPeers(), account.verifiedFingerprints());
+        replayCache.restoreSignatures(account.replaySignatures());
     }
 
     public E2eeSession(String userId, String displayName, KeyPair rsaKeyPair, KeyPair ecdsaKeyPair) {

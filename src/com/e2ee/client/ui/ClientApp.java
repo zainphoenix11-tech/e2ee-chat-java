@@ -13,7 +13,7 @@ public final class ClientApp {
     public static void main(String[] args) {
         SwingUtilities.invokeLater(() -> {
             DarkTheme.apply();
-            new ConnectFrame().setVisible(true);
+            new LoginFrame().setVisible(true);
         });
     }
 }
