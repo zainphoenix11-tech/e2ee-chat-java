@@ -82,6 +82,7 @@ public final class NewDeviceDialog extends JDialog {
         footer.setBackground(DarkTheme.BG_PANEL);
 
         JButton cancelBtn = new JButton("Log Out / Cancel");
+        DarkTheme.styleButton(cancelBtn, DarkTheme.ButtonStyle.SECONDARY);
         cancelBtn.addActionListener(e -> {
             confirmed = false;
             dispose();
@@ -90,8 +91,7 @@ public final class NewDeviceDialog extends JDialog {
         JButton confirmBtn = new JButton(mode == Mode.NEW_DEVICE
                 ? "Create New Keys & Continue"
                 : "Use This Device's Keys");
-        confirmBtn.setBackground(DarkTheme.ACCENT);
-        confirmBtn.setForeground(DarkTheme.TEXT_PRIMARY);
+        DarkTheme.styleButton(confirmBtn, DarkTheme.ButtonStyle.PRIMARY);
         confirmBtn.addActionListener(e -> {
             confirmed = true;
             dispose();

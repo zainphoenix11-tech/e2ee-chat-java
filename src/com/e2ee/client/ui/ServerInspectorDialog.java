@@ -96,8 +96,10 @@ public final class ServerInspectorDialog extends JDialog {
         JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         footer.setBackground(DarkTheme.BG_PANEL);
         JButton clearBtn = new JButton("Clear");
+        DarkTheme.styleButton(clearBtn, DarkTheme.ButtonStyle.SECONDARY);
         clearBtn.addActionListener(e -> clearEntries());
         JButton closeBtn = new JButton("Close");
+        DarkTheme.styleButton(closeBtn, DarkTheme.ButtonStyle.SECONDARY);
         closeBtn.addActionListener(e -> setVisible(false));
         footer.add(clearBtn);
         footer.add(closeBtn);

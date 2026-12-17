@@ -88,14 +88,15 @@ public final class KeyChangeBanner extends JPanel {
         buttons.setBackground(DarkTheme.DANGER_BG);
 
         JButton verifyBtn = new JButton("Verify...");
+        DarkTheme.styleButton(verifyBtn, DarkTheme.ButtonStyle.SECONDARY);
         verifyBtn.addActionListener(e -> actions.onVerifyPeer(alert.userId()));
 
         JButton keepOldBtn = new JButton("Keep old key");
+        DarkTheme.styleButton(keepOldBtn, DarkTheme.ButtonStyle.SECONDARY);
         keepOldBtn.addActionListener(e -> actions.onKeepOldKey(alert.userId()));
 
         JButton acceptNewBtn = new JButton("Accept new key");
-        acceptNewBtn.setBackground(DarkTheme.DANGER);
-        acceptNewBtn.setForeground(DarkTheme.TEXT_PRIMARY);
+        DarkTheme.styleButton(acceptNewBtn, DarkTheme.ButtonStyle.DANGER);
         acceptNewBtn.addActionListener(e -> actions.onAcceptNewKey(alert.userId()));
 
         buttons.add(verifyBtn);

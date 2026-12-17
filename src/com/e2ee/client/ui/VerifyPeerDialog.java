@@ -135,13 +135,13 @@ public final class VerifyPeerDialog extends JDialog {
 
         if (showComparison) {
             JButton keepOldBtn = new JButton("Keep old key");
+            DarkTheme.styleButton(keepOldBtn, DarkTheme.ButtonStyle.SECONDARY);
             keepOldBtn.addActionListener(e -> {
                 actions.onKeepOldKey(peerId);
                 dispose();
             });
             JButton acceptNewBtn = new JButton("Accept new key");
-            acceptNewBtn.setBackground(DarkTheme.DANGER);
-            acceptNewBtn.setForeground(DarkTheme.TEXT_PRIMARY);
+            DarkTheme.styleButton(acceptNewBtn, DarkTheme.ButtonStyle.DANGER);
             acceptNewBtn.addActionListener(e -> {
                 actions.onAcceptNewKey(peerId);
                 dispose();
@@ -151,8 +151,7 @@ public final class VerifyPeerDialog extends JDialog {
         } else {
             markVerifiedButton = new JButton(initialVerified ? "Verified" : "Mark as verified");
             markVerifiedButton.setEnabled(!initialVerified && currentFingerprint != null);
-            markVerifiedButton.setBackground(DarkTheme.ACCENT);
-            markVerifiedButton.setForeground(DarkTheme.TEXT_PRIMARY);
+            DarkTheme.styleButton(markVerifiedButton, DarkTheme.ButtonStyle.PRIMARY);
             markVerifiedButton.addActionListener(e -> {
                 actions.onMarkVerified(peerId);
                 applyBadgeState(true, false);
@@ -163,6 +162,7 @@ public final class VerifyPeerDialog extends JDialog {
         }
 
         JButton closeBtn = new JButton("Close");
+        DarkTheme.styleButton(closeBtn, DarkTheme.ButtonStyle.SECONDARY);
         closeBtn.addActionListener(e -> dispose());
         footer.add(closeBtn);
 

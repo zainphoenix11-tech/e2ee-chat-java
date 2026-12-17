@@ -101,9 +101,9 @@ public final class AddContactDialog extends JDialog {
 
         JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         footer.setBackground(DarkTheme.BG_PANEL);
+        DarkTheme.styleButton(cancelButton, DarkTheme.ButtonStyle.SECONDARY);
         cancelButton.addActionListener(e -> dispose());
-        addButton.setBackground(DarkTheme.ACCENT);
-        addButton.setForeground(DarkTheme.TEXT_PRIMARY);
+        DarkTheme.styleButton(addButton, DarkTheme.ButtonStyle.PRIMARY);
         addButton.addActionListener(e -> onAdd());
         footer.add(cancelButton);
         footer.add(addButton);

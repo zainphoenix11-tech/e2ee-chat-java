@@ -248,12 +248,13 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         JPanel rightHeader = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         rightHeader.setBackground(DarkTheme.BG_SURFACE);
         JButton inspectorBtn = new JButton("What Server Sees");
+        DarkTheme.styleButton(inspectorBtn, DarkTheme.ButtonStyle.SECONDARY);
         inspectorBtn.addActionListener(e -> {
             inspectorDialog.setVisible(true);
             inspectorDialog.toFront();
         });
         JButton disconnectBtn = new JButton(accountStorage != null ? "Log Out" : "Disconnect");
-        disconnectBtn.setForeground(DarkTheme.DANGER);
+        DarkTheme.styleButton(disconnectBtn, DarkTheme.ButtonStyle.DANGER);
         disconnectBtn.addActionListener(e -> {
             shutdownClientAndVault(accountStorage != null);
             dispose();
@@ -335,6 +336,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         sidePanel.add(new JScrollPane(membersList), BorderLayout.CENTER);
 
         verifyPeerButton.setEnabled(false);
+        DarkTheme.styleButton(verifyPeerButton, DarkTheme.ButtonStyle.SECONDARY);
         verifyPeerButton.addActionListener(e -> onVerifySelectedPeer());
         sidePanel.add(verifyPeerButton, BorderLayout.SOUTH);
         root.add(sidePanel, BorderLayout.EAST);
@@ -346,8 +348,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
                 BorderFactory.createEmptyBorder(6, 8, 6, 8)));
         messageField.addActionListener(e -> onSend());
-        sendButton.setBackground(DarkTheme.ACCENT);
-        sendButton.setForeground(DarkTheme.TEXT_PRIMARY);
+        DarkTheme.styleButton(sendButton, DarkTheme.ButtonStyle.PRIMARY);
         sendButton.addActionListener(e -> onSend());
         composer.add(messageField, BorderLayout.CENTER);
         composer.add(sendButton, BorderLayout.EAST);

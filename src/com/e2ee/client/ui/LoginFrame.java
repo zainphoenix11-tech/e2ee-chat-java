@@ -96,11 +96,11 @@ public final class LoginFrame extends JFrame {
         root.add(form, BorderLayout.CENTER);
 
         statusLabel.setForeground(DarkTheme.TEXT_MUTED);
-        loginButton.setBackground(DarkTheme.ACCENT);
-        loginButton.setForeground(DarkTheme.TEXT_PRIMARY);
+        DarkTheme.styleButton(loginButton, DarkTheme.ButtonStyle.PRIMARY);
         loginButton.addActionListener(e -> onLogin());
         getRootPane().setDefaultButton(loginButton);
 
+        DarkTheme.styleButton(registerButton, DarkTheme.ButtonStyle.SECONDARY);
         registerButton.addActionListener(e -> {
             new RegisterFrame(
                     hostField.getText().trim(),

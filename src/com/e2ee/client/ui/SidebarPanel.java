@@ -110,7 +110,7 @@ public final class SidebarPanel extends JPanel {
         header.setBackground(DarkTheme.BG_PANEL);
         contactsHeader.setFont(DarkTheme.UI_FONT_BOLD);
         contactsHeader.setForeground(DarkTheme.TEXT_PRIMARY);
-        addContactBtn.setMargin(new Insets(3, 8, 3, 8));
+        DarkTheme.styleButton(addContactBtn, DarkTheme.ButtonStyle.PRIMARY, new Insets(3, 10, 3, 10));
         addContactBtn.addActionListener(e -> actions.onAddContact());
         header.add(contactsHeader, BorderLayout.WEST);
         header.add(addContactBtn, BorderLayout.EAST);
@@ -144,7 +144,7 @@ public final class SidebarPanel extends JPanel {
         groupRoomField.setToolTipText("Enter group room name (cannot start with dm:)");
         groupRoomField.addActionListener(e -> submitGroupJoin());
         JButton joinBtn = new JButton("Join");
-        joinBtn.setMargin(new Insets(3, 10, 3, 10));
+        DarkTheme.styleButton(joinBtn, DarkTheme.ButtonStyle.PRIMARY, new Insets(3, 10, 3, 10));
         joinBtn.addActionListener(e -> submitGroupJoin());
         joinRow.add(groupRoomField, BorderLayout.CENTER);
         joinRow.add(joinBtn, BorderLayout.EAST);
@@ -307,18 +307,17 @@ public final class SidebarPanel extends JPanel {
         actionBtns.setOpaque(false);
 
         JButton verifyBtn = new JButton("Verify");
-        verifyBtn.setFont(DarkTheme.UI_FONT.deriveFont(11f));
-        verifyBtn.setMargin(new Insets(1, 6, 1, 6));
+        verifyBtn.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(11f));
         verifyBtn.setEnabled(entry.pinned() || entry.blocked());
+        DarkTheme.styleButton(verifyBtn, DarkTheme.ButtonStyle.SECONDARY, new Insets(2, 7, 2, 7));
         verifyBtn.setToolTipText((entry.pinned() || entry.blocked())
                 ? "Verify safety fingerprint for " + entry.username()
                 : "Waiting for peer's signed hello keys");
         verifyBtn.addActionListener(e -> actions.onVerifyPeer(entry.username()));
 
         JButton removeBtn = new JButton("Remove");
-        removeBtn.setFont(DarkTheme.UI_FONT.deriveFont(11f));
-        removeBtn.setForeground(DarkTheme.DANGER);
-        removeBtn.setMargin(new Insets(1, 6, 1, 6));
+        removeBtn.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(11f));
+        DarkTheme.styleButton(removeBtn, DarkTheme.ButtonStyle.DANGER, new Insets(2, 7, 2, 7));
         removeBtn.addActionListener(e -> actions.onRemoveContact(entry.username()));
 
         actionBtns.add(verifyBtn);
@@ -357,8 +356,8 @@ public final class SidebarPanel extends JPanel {
         }
         if (entry.joined()) {
             JButton leaveBtn = new JButton("Leave");
-            leaveBtn.setFont(DarkTheme.UI_FONT.deriveFont(11f));
-            leaveBtn.setMargin(new Insets(1, 6, 1, 6));
+            leaveBtn.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(11f));
+            DarkTheme.styleButton(leaveBtn, DarkTheme.ButtonStyle.SECONDARY, new Insets(2, 7, 2, 7));
             leaveBtn.addActionListener(e -> actions.onLeaveGroupRoom(entry.roomId()));
             right.add(leaveBtn);
         }

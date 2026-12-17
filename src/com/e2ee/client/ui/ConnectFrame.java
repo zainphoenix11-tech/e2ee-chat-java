@@ -66,8 +66,7 @@ public final class ConnectFrame extends JFrame {
         root.add(form, BorderLayout.CENTER);
 
         JButton connectBtn = new JButton("Connect");
-        connectBtn.setBackground(DarkTheme.ACCENT);
-        connectBtn.setForeground(DarkTheme.TEXT_PRIMARY);
+        DarkTheme.styleButton(connectBtn, DarkTheme.ButtonStyle.PRIMARY);
         connectBtn.addActionListener(e -> onConnect());
         getRootPane().setDefaultButton(connectBtn);
 
