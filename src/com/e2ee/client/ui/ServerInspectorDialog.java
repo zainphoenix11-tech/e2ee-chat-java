@@ -43,6 +43,7 @@ public final class ServerInspectorDialog extends JDialog {
             String roomId,
             String from,
             int ivBytes,
+            int padBytes,
             String ctPreview,
             int ctBytes,
             List<String> wrappedUserIds,
@@ -129,6 +130,7 @@ public final class ServerInspectorDialog extends JDialog {
                 envelope.getRoomId(),
                 envelope.getFrom(),
                 envelope.getIv().length,
+                envelope.getPad().length,
                 ctB64,
                 ct.length,
                 wrappedIds,
@@ -163,6 +165,7 @@ public final class ServerInspectorDialog extends JDialog {
                     .append("room=").append(e.roomId()).append(" | ")
                     .append("from=").append(e.from()).append('\n')
                     .append("    iv=").append(e.ivBytes()).append(" B | ")
+                    .append("pad=").append(e.padBytes()).append(" B | ")
                     .append("ct=").append(e.ctPreview()).append(" (").append(e.ctBytes()).append(" B) | ")
                     .append("wrappedKeys=[").append(String.join(", ", e.wrappedUserIds())).append("] | ")
                     .append("sig=").append(e.sigPreview()).append(" (").append(e.sigBytes()).append(" B)")

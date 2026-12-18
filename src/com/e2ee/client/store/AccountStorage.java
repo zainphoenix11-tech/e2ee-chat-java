@@ -48,8 +48,15 @@ public final class AccountStorage {
     private static final String FILE_VERIFIED = "verified-fingerprints.dat";
     private static final String FILE_REPLAY = "replay-cache.dat";
     private static final String FILE_RECEIVED_SHARES = "received-shares.dat";
+    private static final String FILE_TRAFFIC_PADDING = "traffic-padding.dat";
     private static final String FILE_DURESS = "duress.dat";
     private static final String DIR_HISTORY = "history";
+
+    public record TrafficPaddingSettings(boolean paddingEnabled, boolean dummyEnabled, long dummyIntervalMs) {
+        public static TrafficPaddingSettings defaults() {
+            return new TrafficPaddingSettings(true, true, 3_000L);
+        }
+    }
 
     public record StoredMessage(String from, String text, long ts, boolean own, long expiresAt) {
     }
@@ -457,6 +464,44 @@ public final class AccountStorage {
 
     public synchronized LocalVault.DuressRecord loadDuressRecord() {
         return LocalVault.readDuressRecord(accountDir.resolve(FILE_DURESS));
+    }
+
+    public synchronized void saveTrafficPaddingSettings(
+            SecretKey vaultKey, TrafficPaddingSettings settings)
+            throws IOException, GeneralSecurityException {
+        if (vaultKey == null || settings == null) {
+            return;
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            out.writeBoolean(settings.paddingEnabled());
+            out.writeBoolean(settings.dummyEnabled());
+            out.writeLong(settings.dummyIntervalMs());
+            out.flush();
+        }
+        LocalVault.writeEncryptedRecord(
+                accountDir.resolve(FILE_TRAFFIC_PADDING),
+                vaultKey,
+                "traffic-padding",
+                baos.toByteArray());
+    }
+
+    public synchronized TrafficPaddingSettings loadTrafficPaddingSettings(SecretKey vaultKey)
+            throws IOException, GeneralSecurityException {
+        Path file = accountDir.resolve(FILE_TRAFFIC_PADDING);
+        if (vaultKey == null || !Files.exists(file)) {
+            return TrafficPaddingSettings.defaults();
+        }
+        byte[] plain = LocalVault.readEncryptedRecord(file, vaultKey, "traffic-padding");
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(plain))) {
+            boolean padding = in.readBoolean();
+            boolean dummy = in.readBoolean();
+            long interval = in.readLong();
+            if (interval < 1_000L || interval > 30_000L) {
+                interval = 3_000L;
+            }
+            return new TrafficPaddingSettings(padding, dummy, interval);
+        }
     }
 
     /**

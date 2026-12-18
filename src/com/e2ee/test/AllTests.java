@@ -29,6 +29,7 @@ public final class AllTests {
         PhaseJ6Tests.register(runner);
         PhaseJ7Tests.register(runner);
         PhaseJ8Tests.register(runner);
+        PhaseJ9Tests.register(runner);
         PhaseJ10Tests.register(runner);
         PhaseJ11Tests.register(runner);
 

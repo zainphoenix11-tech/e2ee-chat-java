@@ -4,6 +4,7 @@ import com.e2ee.client.AuthClient;
 import com.e2ee.client.ChatClient;
 import com.e2ee.client.ChatClientListener;
 import com.e2ee.client.CodePadCodec;
+import com.e2ee.client.DummyTrafficScheduler;
 import com.e2ee.client.E2eeSession;
 import com.e2ee.client.EphemeralMessageManager;
 import com.e2ee.client.FileTransferManager;
@@ -26,6 +27,7 @@ import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
 import javax.swing.JButton;
 import javax.swing.JComboBox;
+import javax.swing.JDialog;
 import javax.swing.JFileChooser;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
@@ -120,11 +122,19 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final JButton groupVaultButton = new JButton("Group Vault");
     private final JButton settingsButton = new JButton("Settings");
     private final ServerInspectorDialog inspectorDialog;
+    private final TrafficMonitorPanel trafficMonitorPanel;
+    private final JDialog trafficMonitorDialog;
+    private final DummyTrafficScheduler dummyTrafficScheduler;
+    private AccountStorage.TrafficPaddingSettings trafficPaddingSettings;
+    private volatile DummyTarget dummyTargetSnapshot;
     private GroupVaultDialog groupVaultDialog;
     private P2PConnectDialog p2pDialog;
     private final KeyChangeBanner keyChangeBanner;
     private final SidebarPanel sidebarPanel;
     private Timer fileTimeoutTimer;
+
+    private record DummyTarget(String roomId, List<String> members) {
+    }
 
     public ChatFrame(ChatClient client, String initialRoom) {
         this(client, initialRoom, null, null);
@@ -155,6 +165,11 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         this.whiteboardPanel = new WhiteboardPanel(this::sendWhiteboardPayload);
         this.codePadPanel = new CodePadPanel(session.getUserId(), this::sendCodePadState);
         this.inspectorDialog = new ServerInspectorDialog(this);
+        this.trafficPaddingSettings = new AccountStorage.TrafficPaddingSettings(true, false, 3_000L);
+        this.session.setTrafficPaddingEnabled(true);
+        this.trafficMonitorPanel = createTrafficMonitorPanel();
+        this.trafficMonitorDialog = this.trafficMonitorPanel.createDialog(this);
+        this.dummyTrafficScheduler = createDummyScheduler(false, 3_000L);
         this.keyChangeBanner = createKeyChangeBanner();
         this.sidebarPanel = createSidebarPanel(true, true, false);
 
@@ -209,6 +224,13 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         this.whiteboardPanel = new WhiteboardPanel(this::sendWhiteboardPayload);
         this.codePadPanel = new CodePadPanel(session.getUserId(), this::sendCodePadState);
         this.inspectorDialog = new ServerInspectorDialog(this);
+        this.trafficPaddingSettings = loadInitialTrafficSettings(accountStorage, vaultKey);
+        this.session.setTrafficPaddingEnabled(this.trafficPaddingSettings.paddingEnabled());
+        this.trafficMonitorPanel = createTrafficMonitorPanel();
+        this.trafficMonitorDialog = this.trafficMonitorPanel.createDialog(this);
+        this.dummyTrafficScheduler = createDummyScheduler(
+                this.trafficPaddingSettings.dummyEnabled(),
+                this.trafficPaddingSettings.dummyIntervalMs());
         this.keyChangeBanner = createKeyChangeBanner();
         this.sidebarPanel = createSidebarPanel(accountStorage != null, false, true);
         this.p2pTransport = new P2PPeerTransport(session, 0);
@@ -273,6 +295,13 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         this.whiteboardPanel = new WhiteboardPanel(this::sendWhiteboardPayload);
         this.codePadPanel = new CodePadPanel(session.getUserId(), this::sendCodePadState);
         this.inspectorDialog = new ServerInspectorDialog(this);
+        this.trafficPaddingSettings = loadInitialTrafficSettings(accountStorage, vaultKey);
+        this.session.setTrafficPaddingEnabled(this.trafficPaddingSettings.paddingEnabled());
+        this.trafficMonitorPanel = createTrafficMonitorPanel();
+        this.trafficMonitorDialog = this.trafficMonitorPanel.createDialog(this);
+        this.dummyTrafficScheduler = createDummyScheduler(
+                this.trafficPaddingSettings.dummyEnabled(),
+                this.trafficPaddingSettings.dummyIntervalMs());
         this.keyChangeBanner = createKeyChangeBanner();
         this.sidebarPanel = createSidebarPanel(accountStorage != null, true, true);
         this.p2pTransport = new P2PPeerTransport(session, 0);
@@ -282,6 +311,55 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         client.addListener(this);
         joinInitialRooms();
         client.connect();
+    }
+
+    private static AccountStorage.TrafficPaddingSettings loadInitialTrafficSettings(
+            AccountStorage storage, SecretKey key) {
+        if (storage == null || key == null) {
+            return AccountStorage.TrafficPaddingSettings.defaults();
+        }
+        try {
+            return storage.loadTrafficPaddingSettings(key);
+        } catch (IOException | GeneralSecurityException e) {
+            return AccountStorage.TrafficPaddingSettings.defaults();
+        }
+    }
+
+    private TrafficMonitorPanel createTrafficMonitorPanel() {
+        TrafficMonitorPanel panel = new TrafficMonitorPanel(
+                this::openSettingsDialog,
+                () -> {
+                    if (trafficMonitorDialog != null) {
+                        trafficMonitorDialog.setVisible(false);
+                    }
+                });
+        panel.updatePaddingStatus(
+                trafficPaddingSettings.paddingEnabled(),
+                trafficPaddingSettings.dummyEnabled(),
+                trafficPaddingSettings.dummyIntervalMs());
+        return panel;
+    }
+
+    private DummyTrafficScheduler createDummyScheduler(boolean enabled, long intervalMs) {
+        return new DummyTrafficScheduler(
+                this::sendIdleDummyFrame,
+                null,
+                System::currentTimeMillis,
+                intervalMs,
+                !decoyMode && enabled,
+                !decoyMode);
+    }
+
+    private void sendIdleDummyFrame() throws GeneralSecurityException, IOException {
+        DummyTarget target = dummyTargetSnapshot;
+        if (decoyMode || target == null || target.roomId().isEmpty()) {
+            return;
+        }
+        if (!isRoomTransportConnected(target.roomId())) {
+            return;
+        }
+        Envelope dummy = session.encryptDummy(target.roomId(), target.members());
+        sendEnvelopeForRoom(target.roomId(), dummy);
     }
 
     private KeyChangeBanner createKeyChangeBanner() {
@@ -447,6 +525,12 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         groupVaultButton.addActionListener(e -> openGroupVaultDialog());
         DarkTheme.styleButton(settingsButton, DarkTheme.ButtonStyle.SECONDARY);
         settingsButton.addActionListener(e -> openSettingsDialog());
+        JButton trafficMonitorBtn = new JButton("Traffic Monitor");
+        DarkTheme.styleButton(trafficMonitorBtn, DarkTheme.ButtonStyle.SECONDARY);
+        trafficMonitorBtn.addActionListener(e -> {
+            trafficMonitorDialog.setVisible(true);
+            trafficMonitorDialog.toFront();
+        });
         JButton inspectorBtn = new JButton("What Server Sees");
         DarkTheme.styleButton(inspectorBtn, DarkTheme.ButtonStyle.SECONDARY);
         inspectorBtn.addActionListener(e -> {
@@ -479,8 +563,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             rightHeader.add(p2pButton);
         }
         rightHeader.add(groupVaultButton);
-        if (accountStorage != null || decoyMode) {
-            rightHeader.add(settingsButton);
+        rightHeader.add(settingsButton);
+        if (!decoyMode) {
+            rightHeader.add(trafficMonitorBtn);
         }
         rightHeader.add(inspectorBtn);
         rightHeader.add(disconnectBtn);
@@ -890,8 +975,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         try {
             if (expiresAt > 0L) {
                 byte[] utf8 = trimmed.getBytes(StandardCharsets.UTF_8);
-                Envelope env = session.encryptTextBytes(currentRoom, utf8, currentRoomMembers, expiresAt);
-                sendEnvelopeForRoom(currentRoom, env);
+                List<Envelope> envs = session.encryptTextFrames(
+                        currentRoom, utf8, currentRoomMembers, expiresAt);
+                sendEnvelopesForRoom(currentRoom, envs);
+                Envelope firstEnv = envs.get(0);
                 messageArea.setText("");
                 long renderNow = System.currentTimeMillis();
                 EphemeralMessageManager.EphemeralEntry entry = ephemeralManager.addMessage(
@@ -899,19 +986,21 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                         session.getUserId(),
                         true,
                         utf8,
-                        env.getTs(),
-                        env.getExpiresAt(),
+                        firstEnv.getTs(),
+                        firstEnv.getExpiresAt(),
                         renderNow);
                 if (entry != null) {
                     transcriptPane.appendEphemeralChatMessage(entry, renderNow);
                 }
             } else {
-                Envelope env = session.encryptText(currentRoom, trimmed, currentRoomMembers, 0L);
-                sendEnvelopeForRoom(currentRoom, env);
+                List<Envelope> envs = session.encryptTextFrames(
+                        currentRoom, trimmed, currentRoomMembers, 0L);
+                sendEnvelopesForRoom(currentRoom, envs);
+                Envelope firstEnv = envs.get(0);
                 messageArea.setText("");
-                appendChat(env.getTs(), session.getDisplayName() + " (you)", true, trimmed);
+                appendChat(firstEnv.getTs(), session.getDisplayName() + " (you)", true, trimmed);
                 recordAndPersistMessage(currentRoom, new AccountStorage.StoredMessage(
-                        session.getUserId(), trimmed, env.getTs(), true, 0L));
+                        session.getUserId(), trimmed, firstEnv.getTs(), true, 0L));
             }
             if (!blockedInRoom.isEmpty()) {
                 appendSystem("Note: excluded blocked peer(s) from encryption: "
@@ -929,6 +1018,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         try {
             Envelope hello = session.createHello(roomId);
             client.sendEnvelope(hello);
+            if (dummyTrafficScheduler != null) {
+                dummyTrafficScheduler.recordRealTraffic();
+            }
         } catch (GeneralSecurityException | IOException ex) {
             appendSystem("Failed to send hello in '" + roomId + "': " + ex.getMessage());
         }
@@ -957,6 +1049,15 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         return client != null && client.isConnected();
     }
 
+    private void sendEnvelopesForRoom(String roomId, List<Envelope> envelopes) throws IOException {
+        for (Envelope envelope : envelopes) {
+            sendEnvelopeForRoom(roomId, envelope);
+        }
+        if (dummyTrafficScheduler != null && !envelopes.isEmpty()) {
+            dummyTrafficScheduler.recordRealTraffic();
+        }
+    }
+
     private void sendEnvelopeForRoom(String roomId, Envelope envelope) throws IOException {
         String p2pPeer = Envelope.getP2pPeerFromRoomId(roomId, session.getUserId());
         if (p2pPeer != null) {
@@ -976,6 +1077,41 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         refreshSecurityUi();
         refreshOfflineBannerAndComposer();
         refreshSidebar();
+        updateDummyTargetSnapshot();
+    }
+
+    private void updateDummyTargetSnapshot() {
+        if (decoyMode) {
+            dummyTargetSnapshot = null;
+            return;
+        }
+        if (currentRoom != null && !currentRoom.isEmpty() && isRoomTransportConnected(currentRoom)) {
+            dummyTargetSnapshot = new DummyTarget(currentRoom, List.copyOf(currentRoomMembers));
+            return;
+        }
+        if (client != null && client.isConnected()) {
+            for (String roomId : joinedGroupRooms) {
+                List<String> members = presenceByRoom.getOrDefault(roomId, List.of());
+                dummyTargetSnapshot = new DummyTarget(roomId, List.copyOf(members));
+                return;
+            }
+            for (ContactStore.Contact contact : contactStore.listContacts()) {
+                String dmRoom = ContactStore.getDmRoomId(session.getUserId(), contact.username());
+                List<String> members = presenceByRoom.getOrDefault(dmRoom, List.of());
+                dummyTargetSnapshot = new DummyTarget(dmRoom, List.copyOf(members));
+                return;
+            }
+        }
+        if (p2pTransport != null) {
+            List<P2PPeerTransport.PeerInfo> peers = p2pTransport.getConnectedPeers();
+            if (!peers.isEmpty()) {
+                P2PPeerTransport.PeerInfo first = peers.get(0);
+                dummyTargetSnapshot = new DummyTarget(
+                        first.p2pRoomId(), List.of(session.getUserId(), first.userId()));
+                return;
+            }
+        }
+        dummyTargetSnapshot = null;
     }
 
     private void refreshOfflineBannerAndComposer() {
@@ -1347,6 +1483,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     public void onEnvelope(Envelope envelope, byte[] rawPayload) {
         SwingUtilities.invokeLater(() -> {
             inspectorDialog.recordFrame("IN ", envelope, rawPayload.length);
+            trafficMonitorPanel.recordFrame("IN", envelope, rawPayload.length);
             E2eeSession.IncomingResult result = session.processIncoming(envelope);
             handleIncomingResult(envelope, result, false);
         });
@@ -1506,6 +1643,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         } else if (result instanceof E2eeSession.CodePadMessage cp) {
             codePadPanel.receiveState(cp.roomId(), cp.from(), cp.state());
             persistReplayCache();
+        } else if (result instanceof E2eeSession.DummyDropped
+                || result instanceof E2eeSession.FragmentBuffered) {
+            // Valid dummy frames are silently dropped after ECDSA verification; partial fragments
+            // stay buffered until all parts arrive.
         } else if (result instanceof E2eeSession.Dropped dropped) {
             if (currentRoom.equals(dropped.roomId())) {
                 appendSystem("Dropped " + envelope.getType() + " from '" + dropped.from()
@@ -1516,7 +1657,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
 
     @Override
     public void onEnvelopeSent(Envelope envelope, byte[] rawPayload) {
-        SwingUtilities.invokeLater(() -> inspectorDialog.recordFrame("OUT", envelope, rawPayload.length));
+        SwingUtilities.invokeLater(() -> {
+            inspectorDialog.recordFrame("OUT", envelope, rawPayload.length);
+            trafficMonitorPanel.recordFrame("OUT", envelope, rawPayload.length);
+        });
     }
 
     @Override
@@ -1605,12 +1749,43 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void openSettingsDialog() {
-        SettingsDialog dialog = decoyMode || accountStorage == null
-                ? new SettingsDialog(this, session.getUserId(), (cur, dur) -> {
-                    throw new IllegalStateException("Current normal password is incorrect.");
-                })
-                : new SettingsDialog(this, session.getUserId(), accountStorage);
+        boolean duressAllowed = accountStorage != null && !decoyMode;
+        SettingsDialog.DuressSaver duressSaver = (cur, dur) -> {
+            if (!duressAllowed) {
+                throw new IllegalStateException("Duress password requires an account vault.");
+            }
+            accountStorage.saveDuressPassword(cur, dur);
+        };
+        SettingsDialog dialog = new SettingsDialog(
+                this,
+                session.getUserId(),
+                duressSaver,
+                duressAllowed,
+                trafficPaddingSettings,
+                this::applyTrafficPaddingSettings);
         dialog.setVisible(true);
+    }
+
+    private void applyTrafficPaddingSettings(AccountStorage.TrafficPaddingSettings updated) {
+        this.trafficPaddingSettings = updated;
+        session.setTrafficPaddingEnabled(updated.paddingEnabled());
+        if (dummyTrafficScheduler != null) {
+            dummyTrafficScheduler.setIntervalMs(updated.dummyIntervalMs());
+            dummyTrafficScheduler.setEnabled(!decoyMode && updated.dummyEnabled());
+        }
+        trafficMonitorPanel.updatePaddingStatus(
+                updated.paddingEnabled(),
+                !decoyMode && updated.dummyEnabled(),
+                updated.dummyIntervalMs());
+        if (accountStorage != null && vaultKey != null && persistExecutor != null && !decoyMode) {
+            persistExecutor.execute(() -> {
+                try {
+                    accountStorage.saveTrafficPaddingSettings(vaultKey, updated);
+                } catch (IOException | GeneralSecurityException ignored) {
+                    // Best-effort settings persistence.
+                }
+            });
+        }
     }
 
     private void openGroupVaultDialog() {
@@ -1696,9 +1871,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             }
             GroupVault.KeySharePayload payload = new GroupVault.KeySharePayload(
                     vaultId, assignment.shareIndex(), threshold, total, assignment.share());
-            Envelope envelope = session.encryptKeyShare(
+            List<Envelope> envs = session.encryptKeyShareFrames(
                     assignment.roomId(), assignment.recipientUsername(), payload);
-            sendEnvelopeForRoom(assignment.roomId(), envelope);
+            sendEnvelopesForRoom(assignment.roomId(), envs);
             sent.add(assignment.recipientUsername());
         }
         return sent;
@@ -1805,8 +1980,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                         throw new IOException("Disconnected during file transfer");
                     }
                     FileTransferProtocol.FileChunk chunk = prepared.chunks().get(i);
-                    Envelope env = session.encryptFileChunk(targetRoom, dmPeer, chunk);
-                    sendEnvelopeForRoom(targetRoom, env);
+                    List<Envelope> envs = session.encryptFileChunkFrames(targetRoom, dmPeer, chunk);
+                    sendEnvelopesForRoom(targetRoom, envs);
                     sentBytes += chunk.data().length;
                     int sentCount = i + 1;
                     long bytesSnapshot = sentBytes;
@@ -1855,8 +2030,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             return;
         }
         try {
-            Envelope env = session.encryptWhiteboard(roomId, payload, members);
-            sendEnvelopeForRoom(roomId, env);
+            List<Envelope> envs = session.encryptWhiteboardFrames(roomId, payload, members);
+            sendEnvelopesForRoom(roomId, envs);
         } catch (GeneralSecurityException | IOException ex) {
             appendSystem("Whiteboard sync failed: " + ex.getMessage());
         }
@@ -1871,8 +2046,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             return;
         }
         try {
-            Envelope env = session.encryptCodePad(roomId, state, members);
-            sendEnvelopeForRoom(roomId, env);
+            List<Envelope> envs = session.encryptCodePadFrames(roomId, state, members);
+            sendEnvelopesForRoom(roomId, envs);
         } catch (GeneralSecurityException | IOException ex) {
             appendSystem("Code pad sync failed: " + ex.getMessage());
         }
@@ -1976,6 +2151,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 E2eeSession.IncomingResult result) {
             SwingUtilities.invokeLater(() -> {
                 inspectorDialog.recordFrame("P2P", envelope, rawPayload.length);
+                trafficMonitorPanel.recordFrame("P2P<", envelope, rawPayload.length);
                 handleIncomingResult(envelope, result, true);
             });
         }
@@ -1983,8 +2159,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         @Override
         public void onEnvelopeSent(
                 P2PPeerTransport.PeerInfo peer, Envelope envelope, byte[] rawPayload) {
-            SwingUtilities.invokeLater(() ->
-                    inspectorDialog.recordFrame("P2P>", envelope, rawPayload.length));
+            SwingUtilities.invokeLater(() -> {
+                inspectorDialog.recordFrame("P2P>", envelope, rawPayload.length);
+                trafficMonitorPanel.recordFrame("P2P>", envelope, rawPayload.length);
+            });
         }
 
         @Override
@@ -1994,6 +2172,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void shutdownClientAndVault(boolean logout) {
+        if (dummyTrafficScheduler != null) {
+            dummyTrafficScheduler.close();
+        }
         ephemeralManager.stopSwingTimer();
         ephemeralManager.wipeAll();
         if (fileTimeoutTimer != null) {
@@ -2004,6 +2185,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         whiteboardPanel.disposeResources();
         codePadPanel.disposeResources();
         inspectorDialog.dispose();
+        if (trafficMonitorDialog != null) {
+            trafficMonitorDialog.dispose();
+        }
         if (groupVaultDialog != null) {
             groupVaultDialog.dispose();
         }

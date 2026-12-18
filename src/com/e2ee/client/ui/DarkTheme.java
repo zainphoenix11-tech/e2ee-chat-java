@@ -3,6 +3,7 @@ package com.e2ee.client.ui;
 import javax.swing.AbstractButton;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
+import javax.swing.JCheckBox;
 import javax.swing.JComponent;
 import javax.swing.JProgressBar;
 import javax.swing.JTabbedPane;
@@ -294,6 +295,20 @@ public final class DarkTheme {
         tabbedPane.setForeground(TEXT_PRIMARY);
         tabbedPane.setFont(UI_FONT_BOLD);
         tabbedPane.setFocusable(false);
+    }
+
+    /**
+     * Styles a {@link JCheckBox} for readable dark-theme text on Windows.
+     */
+    public static void styleCheckBox(JCheckBox checkBox, Color background) {
+        if (checkBox == null) {
+            return;
+        }
+        checkBox.setOpaque(true);
+        checkBox.setBackground(background != null ? background : BG_PANEL);
+        checkBox.setForeground(TEXT_PRIMARY);
+        checkBox.setFont(UI_FONT);
+        checkBox.setFocusPainted(false);
     }
 
     /**
