@@ -2,11 +2,11 @@ package com.e2ee.client;
 
 import com.e2ee.common.Control;
 import com.e2ee.common.FrameIO;
+import com.e2ee.common.TlsSocketFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.UUID;
 
@@ -56,12 +56,31 @@ public final class AuthClient {
             String loginSecretB64,
             String rsaPublicKeyB64,
             String ecdsaPublicKeyB64) throws IOException {
+        return register(
+                host,
+                port,
+                username,
+                loginSecretB64,
+                rsaPublicKeyB64,
+                ecdsaPublicKeyB64,
+                TlsSocketFactory.ClientTlsConfig.disabled());
+    }
+
+    public static RegisterResult register(
+            String host,
+            int port,
+            String username,
+            String loginSecretB64,
+            String rsaPublicKeyB64,
+            String ecdsaPublicKeyB64,
+            TlsSocketFactory.ClientTlsConfig tlsConfig) throws IOException {
         String reqId = UUID.randomUUID().toString();
         Control resp = sendSingleRequest(
                 host,
                 port,
                 Control.register(reqId, username, loginSecretB64, rsaPublicKeyB64, ecdsaPublicKeyB64),
-                Control.OP_REGISTER_OK);
+                Control.OP_REGISTER_OK,
+                tlsConfig);
         return new RegisterResult(
                 resp.get("username"),
                 resp.get("token"),
@@ -70,12 +89,22 @@ public final class AuthClient {
 
     public static LoginResult login(
             String host, int port, String username, String loginSecretB64) throws IOException {
+        return login(host, port, username, loginSecretB64, TlsSocketFactory.ClientTlsConfig.disabled());
+    }
+
+    public static LoginResult login(
+            String host,
+            int port,
+            String username,
+            String loginSecretB64,
+            TlsSocketFactory.ClientTlsConfig tlsConfig) throws IOException {
         String reqId = UUID.randomUUID().toString();
         Control resp = sendSingleRequest(
                 host,
                 port,
                 Control.login(reqId, username, loginSecretB64),
-                Control.OP_LOGIN_OK);
+                Control.OP_LOGIN_OK,
+                tlsConfig);
         return new LoginResult(
                 resp.get("username"),
                 resp.get("token"),
@@ -85,6 +114,11 @@ public final class AuthClient {
     }
 
     public static void logout(String host, int port, String token) {
+        logout(host, port, token, TlsSocketFactory.ClientTlsConfig.disabled());
+    }
+
+    public static void logout(
+            String host, int port, String token, TlsSocketFactory.ClientTlsConfig tlsConfig) {
         if (token == null || token.isBlank()) {
             return;
         }
@@ -93,7 +127,8 @@ public final class AuthClient {
                     host,
                     port,
                     Control.logout(UUID.randomUUID().toString(), token),
-                    Control.OP_LOGOUT_OK);
+                    Control.OP_LOGOUT_OK,
+                    tlsConfig);
         } catch (IOException ignored) {
             // Best-effort logout.
         }
@@ -105,7 +140,23 @@ public final class AuthClient {
             String token,
             String rsaPublicKeyB64,
             String ecdsaPublicKeyB64) throws IOException {
-        try (Socket socket = connectSocket(host, port)) {
+        replaceKeys(
+                host,
+                port,
+                token,
+                rsaPublicKeyB64,
+                ecdsaPublicKeyB64,
+                TlsSocketFactory.ClientTlsConfig.disabled());
+    }
+
+    public static void replaceKeys(
+            String host,
+            int port,
+            String token,
+            String rsaPublicKeyB64,
+            String ecdsaPublicKeyB64,
+            TlsSocketFactory.ClientTlsConfig tlsConfig) throws IOException {
+        try (Socket socket = connectSocket(host, port, tlsConfig)) {
             OutputStream out = socket.getOutputStream();
             InputStream in = socket.getInputStream();
 
@@ -123,7 +174,17 @@ public final class AuthClient {
 
     public static DirectoryKeys lookupKeys(
             String host, int port, String token, String targetUsername) throws IOException {
-        try (Socket socket = connectSocket(host, port)) {
+        return lookupKeys(
+                host, port, token, targetUsername, TlsSocketFactory.ClientTlsConfig.disabled());
+    }
+
+    public static DirectoryKeys lookupKeys(
+            String host,
+            int port,
+            String token,
+            String targetUsername,
+            TlsSocketFactory.ClientTlsConfig tlsConfig) throws IOException {
+        try (Socket socket = connectSocket(host, port, tlsConfig)) {
             OutputStream out = socket.getOutputStream();
             InputStream in = socket.getInputStream();
 
@@ -141,18 +202,21 @@ public final class AuthClient {
     }
 
     private static Control sendSingleRequest(
-            String host, int port, Control request, String expectedOp) throws IOException {
-        try (Socket socket = connectSocket(host, port)) {
+            String host,
+            int port,
+            Control request,
+            String expectedOp,
+            TlsSocketFactory.ClientTlsConfig tlsConfig) throws IOException {
+        try (Socket socket = connectSocket(host, port, tlsConfig)) {
             FrameIO.writeFrame(socket.getOutputStream(), request.toPayload());
             return readControlExpected(socket.getInputStream(), expectedOp);
         }
     }
 
-    private static Socket connectSocket(String host, int port) throws IOException {
-        Socket socket = new Socket();
-        socket.connect(new InetSocketAddress(host, port), TIMEOUT_MS);
+    private static Socket connectSocket(
+            String host, int port, TlsSocketFactory.ClientTlsConfig tlsConfig) throws IOException {
+        Socket socket = TlsSocketFactory.createClientSocket(host, port, TIMEOUT_MS, tlsConfig);
         socket.setSoTimeout(TIMEOUT_MS);
-        socket.setTcpNoDelay(true);
         return socket;
     }
 

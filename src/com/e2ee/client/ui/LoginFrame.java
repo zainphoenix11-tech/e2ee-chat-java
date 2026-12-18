@@ -7,6 +7,7 @@ import com.e2ee.client.store.AuthCrypto;
 import com.e2ee.client.store.DecoyData;
 import com.e2ee.client.store.LocalVault;
 import com.e2ee.common.Envelope;
+import com.e2ee.common.TlsSocketFactory;
 import com.e2ee.crypto.Rsa;
 import com.e2ee.crypto.Signing;
 import com.e2ee.server.AccountStore;
@@ -14,6 +15,7 @@ import com.e2ee.server.ChatServer;
 
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
+import javax.swing.JCheckBox;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
@@ -46,21 +48,28 @@ public final class LoginFrame extends JFrame {
     private final JTextField usernameField = new JTextField(20);
     private final JPasswordField passwordField = new JPasswordField(20);
     private final JTextField roomField;
+    private final JCheckBox tlsCheckBox = new JCheckBox("Use TLS (SSL) for server connection");
     private final JButton p2pButton = new JButton("P2P LAN Mode");
     private final JButton loginButton = new JButton("Log In");
     private final JButton registerButton = new JButton("Register");
     private final JLabel statusLabel = new JLabel(" ");
 
     public LoginFrame() {
-        this("127.0.0.1", String.valueOf(ChatServer.DEFAULT_PORT), "general");
+        this("127.0.0.1", String.valueOf(ChatServer.DEFAULT_PORT), "general",
+                TlsSocketFactory.ClientTlsConfig.fromProperties().enabled());
     }
 
     public LoginFrame(String host, String port, String room) {
+        this(host, port, room, TlsSocketFactory.ClientTlsConfig.fromProperties().enabled());
+    }
+
+    public LoginFrame(String host, String port, String room, boolean tlsEnabled) {
         super("E2EE Chat - Log In");
         this.hostField = new JTextField(host == null || host.isBlank() ? "127.0.0.1" : host, 20);
         this.portField = new JTextField(
                 port == null || port.isBlank() ? String.valueOf(ChatServer.DEFAULT_PORT) : port, 20);
         this.roomField = new JTextField(room == null || room.isBlank() ? "general" : room, 20);
+        this.tlsCheckBox.setSelected(tlsEnabled);
 
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
         setResizable(false);
@@ -95,6 +104,14 @@ public final class LoginFrame extends JFrame {
         addRow(form, gbc, 2, "Username:", usernameField);
         addRow(form, gbc, 3, "Password:", passwordField);
         addRow(form, gbc, 4, "Initial Room:", roomField);
+
+        DarkTheme.styleCheckBox(tlsCheckBox, DarkTheme.BG_PANEL);
+        tlsCheckBox.setToolTipText(
+                "Optional SSLSocket TLS (uses -De2ee.tls.truststore if set, otherwise accepts self-signed dev cert)");
+        gbc.gridx = 1;
+        gbc.gridy = 5;
+        gbc.weightx = 1.0;
+        form.add(tlsCheckBox, gbc);
         root.add(form, BorderLayout.CENTER);
 
         statusLabel.setForeground(DarkTheme.TEXT_MUTED);
@@ -112,7 +129,8 @@ public final class LoginFrame extends JFrame {
             new RegisterFrame(
                     hostField.getText().trim(),
                     portField.getText().trim(),
-                    roomField.getText().trim()).setVisible(true);
+                    roomField.getText().trim(),
+                    tlsCheckBox.isSelected()).setVisible(true);
             dispose();
         });
 
@@ -189,6 +207,7 @@ public final class LoginFrame extends JFrame {
         }
 
         String canonical = username.toLowerCase(Locale.ROOT);
+        TlsSocketFactory.ClientTlsConfig tlsConfig = resolveTlsConfig();
         setBusy(true, "Authenticating...");
 
         SwingWorker<Void, Void> worker = new SwingWorker<>() {
@@ -215,7 +234,7 @@ public final class LoginFrame extends JFrame {
                         return null;
                     }
 
-                    loginResult = AuthClient.login(host, port, canonical, pwCheck.loginSecret());
+                    loginResult = AuthClient.login(host, port, canonical, pwCheck.loginSecret(), tlsConfig);
 
                     if (!storage.exists()) {
                         needsNewDevice = true;
@@ -225,7 +244,7 @@ public final class LoginFrame extends JFrame {
                     try {
                         unlocked = storage.unlock(password);
                     } catch (LocalVault.WrongVaultPasswordException wrongPw) {
-                        AuthClient.logout(host, port, loginResult.token());
+                        AuthClient.logout(host, port, loginResult.token(), tlsConfig);
                         throw wrongPw;
                     }
 
@@ -264,10 +283,11 @@ public final class LoginFrame extends JFrame {
                             LoginFrame.this, canonical, NewDeviceDialog.Mode.NEW_DEVICE);
                     if (!confirmed) {
                         zero(password);
-                        AuthClient.logout(host, port, loginResult.token());
+                        AuthClient.logout(host, port, loginResult.token(), tlsConfig);
                         return;
                     }
-                    completeNewDeviceSetup(host, port, canonical, room, loginResult.token(), storage, password);
+                    completeNewDeviceSetup(
+                            host, port, canonical, room, loginResult.token(), storage, password, tlsConfig);
                     return;
                 }
 
@@ -276,14 +296,15 @@ public final class LoginFrame extends JFrame {
                     boolean confirmed = NewDeviceDialog.prompt(
                             LoginFrame.this, canonical, NewDeviceDialog.Mode.KEYS_REPLACED);
                     if (!confirmed) {
-                        AuthClient.logout(host, port, loginResult.token());
+                        AuthClient.logout(host, port, loginResult.token(), tlsConfig);
                         return;
                     }
-                    completeReplaceServerKeys(host, port, canonical, room, loginResult.token(), storage, unlocked);
+                    completeReplaceServerKeys(
+                            host, port, canonical, room, loginResult.token(), storage, unlocked, tlsConfig);
                     return;
                 }
 
-                openChat(host, port, canonical, room, loginResult.token(), storage, unlocked);
+                openChat(host, port, canonical, room, loginResult.token(), storage, unlocked, tlsConfig);
             }
         };
         worker.execute();
@@ -296,7 +317,8 @@ public final class LoginFrame extends JFrame {
             String room,
             String token,
             AccountStorage storage,
-            char[] password) {
+            char[] password,
+            TlsSocketFactory.ClientTlsConfig tlsConfig) {
         setBusy(true, "Creating new keys...");
         SwingWorker<AccountStorage.UnlockedAccount, Void> worker = new SwingWorker<>() {
             private Exception failure;
@@ -308,7 +330,7 @@ public final class LoginFrame extends JFrame {
                     KeyPair ecdsa = Signing.generateKeyPair();
                     String rsaB64 = Base64.getEncoder().encodeToString(Rsa.encodePublicKey(rsa.getPublic()));
                     String ecdsaB64 = Base64.getEncoder().encodeToString(Signing.encodePublicKey(ecdsa.getPublic()));
-                    AuthClient.replaceKeys(host, port, token, rsaB64, ecdsaB64);
+                    AuthClient.replaceKeys(host, port, token, rsaB64, ecdsaB64, tlsConfig);
                     return storage.initializeNew(password, rsa, ecdsa);
                 } catch (Exception ex) {
                     failure = ex;
@@ -322,12 +344,12 @@ public final class LoginFrame extends JFrame {
             protected void done() {
                 setBusy(false, " ");
                 if (failure != null) {
-                    AuthClient.logout(host, port, token);
+                    AuthClient.logout(host, port, token, tlsConfig);
                     showError("New device setup failed: " + failure.getMessage());
                     return;
                 }
                 try {
-                    openChat(host, port, username, room, token, storage, get());
+                    openChat(host, port, username, room, token, storage, get(), tlsConfig);
                 } catch (Exception ex) {
                     showError("Failed to open chat: " + ex.getMessage());
                 }
@@ -343,7 +365,8 @@ public final class LoginFrame extends JFrame {
             String room,
             String token,
             AccountStorage storage,
-            AccountStorage.UnlockedAccount unlocked) {
+            AccountStorage.UnlockedAccount unlocked,
+            TlsSocketFactory.ClientTlsConfig tlsConfig) {
         setBusy(true, "Updating server keys...");
         SwingWorker<Void, Void> worker = new SwingWorker<>() {
             private Exception failure;
@@ -355,7 +378,7 @@ public final class LoginFrame extends JFrame {
                             Rsa.encodePublicKey(unlocked.rsaKeyPair().getPublic()));
                     String ecdsaB64 = Base64.getEncoder().encodeToString(
                             Signing.encodePublicKey(unlocked.ecdsaKeyPair().getPublic()));
-                    AuthClient.replaceKeys(host, port, token, rsaB64, ecdsaB64);
+                    AuthClient.replaceKeys(host, port, token, rsaB64, ecdsaB64, tlsConfig);
                 } catch (Exception ex) {
                     failure = ex;
                 }
@@ -366,11 +389,11 @@ public final class LoginFrame extends JFrame {
             protected void done() {
                 setBusy(false, " ");
                 if (failure != null) {
-                    AuthClient.logout(host, port, token);
+                    AuthClient.logout(host, port, token, tlsConfig);
                     showError("Failed to update server keys: " + failure.getMessage());
                     return;
                 }
-                openChat(host, port, username, room, token, storage, unlocked);
+                openChat(host, port, username, room, token, storage, unlocked, tlsConfig);
             }
         };
         worker.execute();
@@ -383,11 +406,23 @@ public final class LoginFrame extends JFrame {
             String room,
             String token,
             AccountStorage storage,
-            AccountStorage.UnlockedAccount unlocked) {
-        ChatClient client = new ChatClient(host, port, username, token);
+            AccountStorage.UnlockedAccount unlocked,
+            TlsSocketFactory.ClientTlsConfig tlsConfig) {
+        ChatClient client = new ChatClient(host, port, username, token, tlsConfig);
         ChatFrame chatFrame = new ChatFrame(client, room, storage, unlocked);
         chatFrame.setVisible(true);
         dispose();
+    }
+
+    private TlsSocketFactory.ClientTlsConfig resolveTlsConfig() {
+        if (!tlsCheckBox.isSelected()) {
+            return TlsSocketFactory.ClientTlsConfig.disabled();
+        }
+        TlsSocketFactory.ClientTlsConfig propConfig = TlsSocketFactory.ClientTlsConfig.fromProperties();
+        if (propConfig.enabled() && (propConfig.truststorePath() != null || propConfig.trustSelfSigned())) {
+            return propConfig;
+        }
+        return TlsSocketFactory.ClientTlsConfig.trustingSelfSigned();
     }
 
     private void onP2pLanMode() {

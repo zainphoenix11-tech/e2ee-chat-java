@@ -3,12 +3,12 @@ package com.e2ee.client;
 import com.e2ee.common.Control;
 import com.e2ee.common.Envelope;
 import com.e2ee.common.FrameIO;
+import com.e2ee.common.TlsSocketFactory;
 
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.Collections;
 import java.util.Set;
@@ -36,6 +36,7 @@ public final class ChatClient implements Closeable {
     private final int port;
     private final String displayName;
     private final long[] reconnectBackoffMs;
+    private final TlsSocketFactory.ClientTlsConfig tlsConfig;
     private final CopyOnWriteArrayList<ChatClientListener> listeners = new CopyOnWriteArrayList<>();
     private final Set<String> joinedRooms = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, CompletableFuture<AuthClient.DirectoryKeys>> pendingLookups =
@@ -51,15 +52,36 @@ public final class ChatClient implements Closeable {
     private Thread ioThread;
 
     public ChatClient(String host, int port, String displayName) {
-        this(host, port, displayName, DEFAULT_RECONNECT_BACKOFF_MS);
+        this(host, port, displayName, DEFAULT_RECONNECT_BACKOFF_MS,
+                TlsSocketFactory.ClientTlsConfig.disabled());
     }
 
     public ChatClient(String host, int port, String displayName, String authToken) {
-        this(host, port, displayName, DEFAULT_RECONNECT_BACKOFF_MS);
+        this(host, port, displayName, DEFAULT_RECONNECT_BACKOFF_MS,
+                TlsSocketFactory.ClientTlsConfig.disabled());
+        this.authToken = authToken;
+    }
+
+    public ChatClient(
+            String host,
+            int port,
+            String displayName,
+            String authToken,
+            TlsSocketFactory.ClientTlsConfig tlsConfig) {
+        this(host, port, displayName, DEFAULT_RECONNECT_BACKOFF_MS, tlsConfig);
         this.authToken = authToken;
     }
 
     public ChatClient(String host, int port, String displayName, long[] reconnectBackoffMs) {
+        this(host, port, displayName, reconnectBackoffMs, TlsSocketFactory.ClientTlsConfig.disabled());
+    }
+
+    public ChatClient(
+            String host,
+            int port,
+            String displayName,
+            long[] reconnectBackoffMs,
+            TlsSocketFactory.ClientTlsConfig tlsConfig) {
         if (host == null || host.isBlank()) {
             throw new IllegalArgumentException("Host must not be blank");
         }
@@ -76,6 +98,13 @@ public final class ChatClient implements Closeable {
         this.port = port;
         this.displayName = displayName.trim();
         this.reconnectBackoffMs = reconnectBackoffMs.clone();
+        this.tlsConfig = tlsConfig == null
+                ? TlsSocketFactory.ClientTlsConfig.disabled()
+                : tlsConfig;
+    }
+
+    public TlsSocketFactory.ClientTlsConfig getTlsConfig() {
+        return tlsConfig;
     }
 
     public String getHost() {
@@ -232,9 +261,8 @@ public final class ChatClient implements Closeable {
         while (running) {
             String disconnectReason = "Connection closed";
             try {
-                Socket s = new Socket();
-                s.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
-                s.setTcpNoDelay(true);
+                Socket s = TlsSocketFactory.createClientSocket(
+                        host, port, CONNECT_TIMEOUT_MS, tlsConfig);
 
                 synchronized (writeLock) {
                     if (!running) {

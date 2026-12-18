@@ -1,6 +1,7 @@
 package com.e2ee.server;
 
 import com.e2ee.common.Control;
+import com.e2ee.common.TlsSocketFactory;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -31,6 +32,7 @@ public final class ChatServer implements Closeable {
     private final SessionStore sessionStore;
     private final AuthRateLimiter rateLimiter;
     private final OfflineMailboxStore mailboxStore;
+    private final TlsSocketFactory.ServerTlsConfig tlsConfig;
     private final RoomRegistry registry = new RoomRegistry();
     private final ExecutorService executor = Executors.newCachedThreadPool(runnable -> {
         Thread t = new Thread(runnable, "e2ee-server-worker");
@@ -57,19 +59,42 @@ public final class ChatServer implements Closeable {
         this.sessionStore = null;
         this.rateLimiter = null;
         this.mailboxStore = null;
+        this.tlsConfig = TlsSocketFactory.ServerTlsConfig.disabled();
     }
 
     /**
      * Full account-authenticated server backed by {@code dataDir} (e.g. {@code server-data/}).
      */
     public ChatServer(int port, Path dataDir) throws IOException {
-        this(port, dataDir, System::currentTimeMillis, DEFAULT_AUTH_TIMEOUT_MS);
+        this(port, dataDir, System::currentTimeMillis, DEFAULT_AUTH_TIMEOUT_MS,
+                TlsSocketFactory.ServerTlsConfig.disabled());
+    }
+
+    /**
+     * Account-authenticated server with optional TLS configuration.
+     */
+    public ChatServer(int port, Path dataDir, TlsSocketFactory.ServerTlsConfig tlsConfig)
+            throws IOException {
+        this(port, dataDir, System::currentTimeMillis, DEFAULT_AUTH_TIMEOUT_MS, tlsConfig);
     }
 
     /**
      * Account-authenticated server with injectable clock and auth timeout (for tests).
      */
-    public ChatServer(int port, Path dataDir, LongSupplier clock, long authTimeoutMs) throws IOException {
+    public ChatServer(int port, Path dataDir, LongSupplier clock, long authTimeoutMs)
+            throws IOException {
+        this(port, dataDir, clock, authTimeoutMs, TlsSocketFactory.ServerTlsConfig.disabled());
+    }
+
+    /**
+     * Account-authenticated server with injectable clock, auth timeout, and optional TLS.
+     */
+    public ChatServer(
+            int port,
+            Path dataDir,
+            LongSupplier clock,
+            long authTimeoutMs,
+            TlsSocketFactory.ServerTlsConfig tlsConfig) throws IOException {
         this.requestedPort = port;
         this.authRequired = true;
         this.authTimeoutMs = authTimeoutMs;
@@ -79,6 +104,9 @@ public final class ChatServer implements Closeable {
         this.rateLimiter = new AuthRateLimiter(this.clock);
         this.mailboxStore = new OfflineMailboxStore(
                 dataDir, this.clock, OfflineMailboxStore.DEFAULT_EXPIRY_MS);
+        this.tlsConfig = tlsConfig == null
+                ? TlsSocketFactory.ServerTlsConfig.disabled()
+                : tlsConfig;
     }
 
     /**
@@ -88,8 +116,12 @@ public final class ChatServer implements Closeable {
         if (serverSocket != null) {
             return;
         }
-        serverSocket = new ServerSocket(requestedPort);
+        serverSocket = TlsSocketFactory.createServerSocket(requestedPort, tlsConfig);
         running = true;
+    }
+
+    public boolean isTlsEnabled() {
+        return tlsConfig.enabled();
     }
 
     public int getPort() {
@@ -209,12 +241,64 @@ public final class ChatServer implements Closeable {
 
     public static void main(String[] args) throws IOException {
         int port = DEFAULT_PORT;
-        if (args.length > 0) {
-            port = Integer.parseInt(args[0]);
+        boolean tlsFlag = false;
+        String keystore = null;
+        String keystorePass = null;
+        String keyPass = null;
+
+        for (int i = 0; i < args.length; i++) {
+            String arg = args[i];
+            if ("--tls".equals(arg)) {
+                tlsFlag = true;
+            } else if ("--port".equals(arg) && i + 1 < args.length) {
+                port = Integer.parseInt(args[++i]);
+            } else if ("--keystore".equals(arg) && i + 1 < args.length) {
+                keystore = args[++i];
+                tlsFlag = true;
+            } else if ("--keystore-pass".equals(arg) && i + 1 < args.length) {
+                keystorePass = args[++i];
+            } else if ("--key-pass".equals(arg) && i + 1 < args.length) {
+                keyPass = args[++i];
+            } else if (!arg.startsWith("--")) {
+                port = Integer.parseInt(arg);
+            } else {
+                throw new IllegalArgumentException("Unknown or incomplete option: " + arg);
+            }
         }
-        ChatServer server = new ChatServer(port, Path.of("server-data"));
+
+        TlsSocketFactory.ServerTlsConfig tlsConfig;
+        if (tlsFlag || keystore != null) {
+            if (keystore == null || keystore.isBlank()) {
+                keystore = System.getProperty(TlsSocketFactory.PROP_KEYSTORE);
+            }
+            if (keystore == null || keystore.isBlank()) {
+                throw new IllegalArgumentException(
+                        "TLS requires --keystore <path> or -D" + TlsSocketFactory.PROP_KEYSTORE + "=<path>");
+            }
+            if (keystorePass == null) {
+                String envPass = System.getenv("E2EE_TLS_KEYSTORE_PASS");
+                keystorePass = envPass != null
+                        ? envPass
+                        : System.getProperty(TlsSocketFactory.PROP_KEYSTORE_PASS, "");
+            }
+            if (keyPass == null) {
+                String envKeyPass = System.getenv("E2EE_TLS_KEY_PASS");
+                keyPass = envKeyPass != null
+                        ? envKeyPass
+                        : System.getProperty(TlsSocketFactory.PROP_KEY_PASS, keystorePass);
+            }
+            tlsConfig = TlsSocketFactory.ServerTlsConfig.fromKeystore(
+                    Path.of(keystore),
+                    keystorePass.toCharArray(),
+                    keyPass.toCharArray());
+        } else {
+            tlsConfig = TlsSocketFactory.ServerTlsConfig.fromProperties();
+        }
+
+        ChatServer server = new ChatServer(port, Path.of("server-data"), tlsConfig);
         server.bind();
-        System.out.println("ChatServer listening on port " + server.getPort() + " (account auth enabled)");
+        System.out.println("ChatServer listening on port " + server.getPort()
+                + " (account auth enabled, TLS: " + (server.isTlsEnabled() ? "ON" : "OFF") + ")");
         Runtime.getRuntime().addShutdownHook(new Thread(server::close, "e2ee-server-shutdown"));
         server.acceptLoop();
     }

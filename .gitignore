@@ -1,4 +1,11 @@
 out/
+dist/
 server-data/
+certs/
 *.class
 *.log
+*.p12
+*.jks
+*.cer
+*.crt
+*.key

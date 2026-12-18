@@ -5,6 +5,7 @@ import com.e2ee.client.ChatClient;
 import com.e2ee.client.store.AccountStorage;
 import com.e2ee.client.store.AuthCrypto;
 import com.e2ee.common.Envelope;
+import com.e2ee.common.TlsSocketFactory;
 import com.e2ee.crypto.Rsa;
 import com.e2ee.crypto.Signing;
 import com.e2ee.server.AccountStore;
@@ -12,6 +13,7 @@ import com.e2ee.server.ChatServer;
 
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
+import javax.swing.JCheckBox;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
@@ -44,16 +46,22 @@ public final class RegisterFrame extends JFrame {
     private final JPasswordField passwordField = new JPasswordField(20);
     private final JPasswordField confirmField = new JPasswordField(20);
     private final JTextField roomField;
+    private final JCheckBox tlsCheckBox = new JCheckBox("Use TLS (SSL) for server connection");
     private final JButton registerButton = new JButton("Create Account");
     private final JButton backButton = new JButton("Back to Login");
     private final JLabel statusLabel = new JLabel(" ");
 
     public RegisterFrame(String host, String port, String room) {
+        this(host, port, room, TlsSocketFactory.ClientTlsConfig.fromProperties().enabled());
+    }
+
+    public RegisterFrame(String host, String port, String room, boolean tlsEnabled) {
         super("E2EE Chat - Register");
         this.hostField = new JTextField(host == null || host.isBlank() ? "127.0.0.1" : host, 20);
         this.portField = new JTextField(
                 port == null || port.isBlank() ? String.valueOf(ChatServer.DEFAULT_PORT) : port, 20);
         this.roomField = new JTextField(room == null || room.isBlank() ? "general" : room, 20);
+        this.tlsCheckBox.setSelected(tlsEnabled);
 
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
         setResizable(false);
@@ -89,6 +97,14 @@ public final class RegisterFrame extends JFrame {
         addRow(form, gbc, 3, "Password:", passwordField);
         addRow(form, gbc, 4, "Confirm Password:", confirmField);
         addRow(form, gbc, 5, "Initial Room:", roomField);
+
+        DarkTheme.styleCheckBox(tlsCheckBox, DarkTheme.BG_PANEL);
+        tlsCheckBox.setToolTipText(
+                "Optional SSLSocket TLS (uses -De2ee.tls.truststore if set, otherwise accepts self-signed dev cert)");
+        gbc.gridx = 1;
+        gbc.gridy = 6;
+        gbc.weightx = 1.0;
+        form.add(tlsCheckBox, gbc);
         root.add(form, BorderLayout.CENTER);
 
         statusLabel.setForeground(DarkTheme.TEXT_MUTED);
@@ -98,7 +114,11 @@ public final class RegisterFrame extends JFrame {
 
         DarkTheme.styleButton(backButton, DarkTheme.ButtonStyle.SECONDARY);
         backButton.addActionListener(e -> {
-            new LoginFrame(hostField.getText().trim(), portField.getText().trim(), roomField.getText().trim())
+            new LoginFrame(
+                    hostField.getText().trim(),
+                    portField.getText().trim(),
+                    roomField.getText().trim(),
+                    tlsCheckBox.isSelected())
                     .setVisible(true);
             dispose();
         });
@@ -182,6 +202,7 @@ public final class RegisterFrame extends JFrame {
         }
 
         String canonical = username.toLowerCase(Locale.ROOT);
+        TlsSocketFactory.ClientTlsConfig tlsConfig = resolveTlsConfig();
         setBusy(true, "Generating keys & registering...");
 
         SwingWorker<Void, Void> worker = new SwingWorker<>() {
@@ -199,7 +220,8 @@ public final class RegisterFrame extends JFrame {
                     String ecdsaB64 = Base64.getEncoder().encodeToString(Signing.encodePublicKey(ecdsa.getPublic()));
                     String loginSecret = AuthCrypto.deriveLoginSecret(password, canonical);
 
-                    regResult = AuthClient.register(host, port, canonical, loginSecret, rsaB64, ecdsaB64);
+                    regResult = AuthClient.register(
+                            host, port, canonical, loginSecret, rsaB64, ecdsaB64, tlsConfig);
                     storage = new AccountStorage(canonical);
                     unlocked = storage.initializeNew(password, rsa, ecdsa);
                 } catch (Exception ex) {
@@ -217,13 +239,24 @@ public final class RegisterFrame extends JFrame {
                     showError(failure.getMessage());
                     return;
                 }
-                ChatClient client = new ChatClient(host, port, canonical, regResult.token());
+                ChatClient client = new ChatClient(host, port, canonical, regResult.token(), tlsConfig);
                 ChatFrame chatFrame = new ChatFrame(client, room, storage, unlocked);
                 chatFrame.setVisible(true);
                 dispose();
             }
         };
         worker.execute();
+    }
+
+    private TlsSocketFactory.ClientTlsConfig resolveTlsConfig() {
+        if (!tlsCheckBox.isSelected()) {
+            return TlsSocketFactory.ClientTlsConfig.disabled();
+        }
+        TlsSocketFactory.ClientTlsConfig propConfig = TlsSocketFactory.ClientTlsConfig.fromProperties();
+        if (propConfig.enabled() && (propConfig.truststorePath() != null || propConfig.trustSelfSigned())) {
+            return propConfig;
+        }
+        return TlsSocketFactory.ClientTlsConfig.trustingSelfSigned();
     }
 
     private void setBusy(boolean busy, String status) {

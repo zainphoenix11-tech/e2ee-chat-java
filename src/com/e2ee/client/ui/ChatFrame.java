@@ -578,7 +578,11 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                         || currentRoom.isEmpty()
                         ? "general"
                         : currentRoom;
-                new LoginFrame(client.getHost(), String.valueOf(client.getPort()), fallbackRoom)
+                new LoginFrame(
+                        client.getHost(),
+                        String.valueOf(client.getPort()),
+                        fallbackRoom,
+                        client.getTlsConfig().enabled())
                         .setVisible(true);
             } else {
                 new ConnectFrame().setVisible(true);
