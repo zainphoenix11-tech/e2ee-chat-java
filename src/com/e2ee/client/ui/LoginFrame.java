@@ -46,6 +46,7 @@ public final class LoginFrame extends JFrame {
     private final JTextField usernameField = new JTextField(20);
     private final JPasswordField passwordField = new JPasswordField(20);
     private final JTextField roomField;
+    private final JButton p2pButton = new JButton("P2P LAN Mode");
     private final JButton loginButton = new JButton("Log In");
     private final JButton registerButton = new JButton("Register");
     private final JLabel statusLabel = new JLabel(" ");
@@ -97,6 +98,11 @@ public final class LoginFrame extends JFrame {
         root.add(form, BorderLayout.CENTER);
 
         statusLabel.setForeground(DarkTheme.TEXT_MUTED);
+        DarkTheme.styleButton(p2pButton, DarkTheme.ButtonStyle.SECONDARY);
+        p2pButton.setToolTipText(
+                "Start offline Direct P2P LAN chat without a central server (password optional)");
+        p2pButton.addActionListener(e -> onP2pLanMode());
+
         DarkTheme.styleButton(loginButton, DarkTheme.ButtonStyle.PRIMARY);
         loginButton.addActionListener(e -> onLogin());
         getRootPane().setDefaultButton(loginButton);
@@ -112,6 +118,7 @@ public final class LoginFrame extends JFrame {
 
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         buttons.setBackground(DarkTheme.BG_PANEL);
+        buttons.add(p2pButton);
         buttons.add(registerButton);
         buttons.add(loginButton);
 
@@ -383,7 +390,73 @@ public final class LoginFrame extends JFrame {
         dispose();
     }
 
+    private void onP2pLanMode() {
+        String username = usernameField.getText().trim();
+        char[] password = passwordField.getPassword();
+        if (!AccountStore.isValidUsername(username)) {
+            zero(password);
+            showError("Enter a username (3-32 letters, digits, or underscores) to start P2P LAN Mode.");
+            usernameField.requestFocusInWindow();
+            return;
+        }
+        String canonical = username.toLowerCase(Locale.ROOT);
+        setBusy(true, "Starting P2P LAN Mode...");
+
+        SwingWorker<Void, Void> worker = new SwingWorker<>() {
+            private AccountStorage storage;
+            private AccountStorage.UnlockedAccount unlocked;
+            private DecoyData.DecoySession decoySession;
+            private Exception failure;
+
+            @Override
+            protected Void doInBackground() {
+                try {
+                    if (password.length > 0) {
+                        AccountStorage candidate = new AccountStorage(canonical);
+                        LocalVault.DuressRecord duressRecord = candidate.loadDuressRecord();
+                        if (duressRecord != null) {
+                            AuthCrypto.LoginPasswordCheck pwCheck =
+                                    AuthCrypto.evaluateLoginPasswords(password, canonical, duressRecord);
+                            if (pwCheck.duressMatch()) {
+                                candidate.wipeAccountDirectory();
+                                decoySession = DecoyData.create(canonical);
+                                return null;
+                            }
+                        }
+                        if (candidate.exists()) {
+                            storage = candidate;
+                            unlocked = candidate.unlock(password);
+                        }
+                    }
+                } catch (Exception ex) {
+                    failure = ex;
+                } finally {
+                    zero(password);
+                }
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                setBusy(false, " ");
+                if (failure != null) {
+                    showError(failure.getMessage());
+                    return;
+                }
+                if (decoySession != null) {
+                    new ChatFrame(decoySession).setVisible(true);
+                    dispose();
+                    return;
+                }
+                new ChatFrame(canonical, storage, unlocked).setVisible(true);
+                dispose();
+            }
+        };
+        worker.execute();
+    }
+
     private void setBusy(boolean busy, String status) {
+        p2pButton.setEnabled(!busy);
         loginButton.setEnabled(!busy);
         registerButton.setEnabled(!busy);
         statusLabel.setText(status);

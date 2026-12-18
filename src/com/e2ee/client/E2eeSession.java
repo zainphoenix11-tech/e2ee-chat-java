@@ -362,7 +362,7 @@ public final class E2eeSession {
     public Envelope encryptFileChunk(
             String roomId, String recipientId, FileTransferProtocol.FileChunk chunk)
             throws GeneralSecurityException {
-        if (roomId == null || !roomId.startsWith("dm:")) {
+        if (roomId == null || (!roomId.startsWith("dm:") && !roomId.startsWith("p2p:"))) {
             throw new IllegalArgumentException("Encrypted file sharing is only allowed in direct chats");
         }
         if (recipientId == null || recipientId.equals(userId)) {
@@ -529,7 +529,7 @@ public final class E2eeSession {
         }
 
         if ("file-chunk".equals(envelope.getType())) {
-            if (roomId == null || !roomId.startsWith("dm:")) {
+            if (roomId == null || (!roomId.startsWith("dm:") && !roomId.startsWith("p2p:"))) {
                 return new Dropped(roomId, from, "file-dm-only");
             }
             if (envelope.getWrappedKeys().size() != 1

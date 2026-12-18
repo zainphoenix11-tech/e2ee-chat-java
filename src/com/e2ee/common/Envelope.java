@@ -285,11 +285,37 @@ public final class Envelope {
         if (roomId == null || roomId.isBlank()) {
             return false;
         }
-        int limit = roomId.startsWith("dm:") ? MAX_DM_ROOM_ID_LENGTH : MAX_ID_LENGTH;
+        int limit = (roomId.startsWith("dm:") || roomId.startsWith("p2p:"))
+                ? MAX_DM_ROOM_ID_LENGTH
+                : MAX_ID_LENGTH;
         return roomId.length() <= limit;
     }
 
     public static String getDmRoomId(String userA, String userB) {
+        return buildPairRoomId("dm:", userA, userB);
+    }
+
+    public static String getP2pRoomId(String userA, String userB) {
+        return buildPairRoomId("p2p:", userA, userB);
+    }
+
+    public static String[] parseDmRoomId(String roomId) {
+        return parsePairRoomId(roomId, "dm:", true);
+    }
+
+    public static String[] parseP2pRoomId(String roomId) {
+        return parsePairRoomId(roomId, "p2p:", false);
+    }
+
+    public static String getDmPeerFromRoomId(String roomId, String myUsername) {
+        return getPairPeerFromRoomId(roomId, "dm:", myUsername, true);
+    }
+
+    public static String getP2pPeerFromRoomId(String roomId, String myUsername) {
+        return getPairPeerFromRoomId(roomId, "p2p:", myUsername, false);
+    }
+
+    private static String buildPairRoomId(String prefix, String userA, String userB) {
         if (userA == null || userB == null) {
             throw new IllegalArgumentException("Usernames must not be null");
         }
@@ -298,11 +324,11 @@ public final class Envelope {
         if (a.isEmpty() || b.isEmpty()) {
             throw new IllegalArgumentException("Usernames must not be blank");
         }
-        return a.compareTo(b) < 0 ? "dm:" + a + ":" + b : "dm:" + b + ":" + a;
+        return a.compareTo(b) < 0 ? prefix + a + ":" + b : prefix + b + ":" + a;
     }
 
-    public static String[] parseDmRoomId(String roomId) {
-        if (roomId == null || !roomId.startsWith("dm:")) {
+    private static String[] parsePairRoomId(String roomId, String prefix, boolean strictUsername) {
+        if (roomId == null || !roomId.startsWith(prefix)) {
             return null;
         }
         String[] parts = roomId.split(":", -1);
@@ -311,17 +337,20 @@ public final class Envelope {
         }
         String userA = parts[1];
         String userB = parts[2];
-        if (!isCanonicalUsername(userA) || !isCanonicalUsername(userB) || userA.compareTo(userB) >= 0) {
+        boolean validA = strictUsername ? isCanonicalUsername(userA) : isP2pParticipant(userA);
+        boolean validB = strictUsername ? isCanonicalUsername(userB) : isP2pParticipant(userB);
+        if (!validA || !validB || userA.compareTo(userB) >= 0) {
             return null;
         }
         return new String[] { userA, userB };
     }
 
-    public static String getDmPeerFromRoomId(String roomId, String myUsername) {
+    private static String getPairPeerFromRoomId(
+            String roomId, String prefix, String myUsername, boolean strictUsername) {
         if (myUsername == null) {
             return null;
         }
-        String[] participants = parseDmRoomId(roomId);
+        String[] participants = parsePairRoomId(roomId, prefix, strictUsername);
         if (participants == null) {
             return null;
         }
@@ -333,6 +362,19 @@ public final class Envelope {
             return participants[0];
         }
         return null;
+    }
+
+    private static boolean isP2pParticipant(String u) {
+        if (u == null || u.isEmpty() || u.length() > MAX_ID_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < u.length(); i++) {
+            char c = u.charAt(i);
+            if (c == ':' || Character.isWhitespace(c)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isCanonicalUsername(String u) {

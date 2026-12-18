@@ -7,6 +7,8 @@ import com.e2ee.client.CodePadCodec;
 import com.e2ee.client.E2eeSession;
 import com.e2ee.client.EphemeralMessageManager;
 import com.e2ee.client.FileTransferManager;
+import com.e2ee.client.LanDiscovery;
+import com.e2ee.client.P2PPeerTransport;
 import com.e2ee.client.WhiteboardCodec;
 import com.e2ee.client.store.AccountStorage;
 import com.e2ee.client.store.ContactStore;
@@ -79,20 +81,25 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final SecretKey vaultKey;
     private final ContactStore contactStore;
     private final boolean decoyMode;
+    private final boolean p2pOnlyMode;
     private final Map<String, Boolean> decoyVerifiedPeers;
     private final EphemeralMessageManager ephemeralManager = new EphemeralMessageManager();
     private final FileTransferManager fileTransferManager = new FileTransferManager();
     private final Map<String, List<AccountStorage.StoredMessage>> roomHistories = new LinkedHashMap<>();
     private final List<AccountStorage.ReceivedShare> receivedShares = new ArrayList<>();
     private final Map<String, List<String>> presenceByRoom = new LinkedHashMap<>();
+    private final Map<String, P2PPeerTransport.PeerInfo> p2pPeersByRoom = new LinkedHashMap<>();
     private final Map<String, Integer> unreadByRoom = new LinkedHashMap<>();
     private final Set<String> joinedGroupRooms = new LinkedHashSet<>();
     private final ExecutorService persistExecutor;
     private final ExecutorService fileSendExecutor;
+    private final P2PPeerTransport p2pTransport;
+    private LanDiscovery lanDiscovery;
     private final Set<String> currentRoomMembers = new LinkedHashSet<>();
     private volatile String currentRoom;
 
     private final JLabel e2eeBanner = new JLabel();
+    private final JLabel directP2pBadge = new JLabel("Direct P2P");
     private final JLabel statusLabel = new JLabel("Connecting...");
     private final JLabel roomLabel = new JLabel();
     private final JLabel offlineBanner = new JLabel();
@@ -109,10 +116,12 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final JComboBox<EphemeralMessageManager.TimerOption> timerCombo =
             new JComboBox<>(EphemeralMessageManager.TimerOption.values());
     private final JButton sendButton = new JButton("Send");
+    private final JButton p2pButton = new JButton("LAN / P2P");
     private final JButton groupVaultButton = new JButton("Group Vault");
     private final JButton settingsButton = new JButton("Settings");
     private final ServerInspectorDialog inspectorDialog;
     private GroupVaultDialog groupVaultDialog;
+    private P2PConnectDialog p2pDialog;
     private final KeyChangeBanner keyChangeBanner;
     private final SidebarPanel sidebarPanel;
     private Timer fileTimeoutTimer;
@@ -138,6 +147,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 : decoy.roomHistories().entrySet()) {
             this.roomHistories.put(entry.getKey(), new ArrayList<>(entry.getValue()));
         }
+        this.p2pOnlyMode = false;
+        this.p2pTransport = null;
         this.persistExecutor = null;
         this.fileSendExecutor = null;
         this.currentRoom = decoy.initialRoomId() == null ? "" : decoy.initialRoomId();
@@ -145,11 +156,73 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         this.codePadPanel = new CodePadPanel(session.getUserId(), this::sendCodePadState);
         this.inspectorDialog = new ServerInspectorDialog(this);
         this.keyChangeBanner = createKeyChangeBanner();
-        this.sidebarPanel = createSidebarPanel(true);
+        this.sidebarPanel = createSidebarPanel(true, true, false);
 
         statusLabel.setText("Offline");
         statusLabel.setForeground(DarkTheme.TEXT_MUTED);
         initWindowLayoutAndTimers();
+    }
+
+    /**
+     * Opens offline P2P Direct LAN Mode without a central server (Spec 4.3).
+     */
+    public ChatFrame(
+            String p2pUsername,
+            AccountStorage accountStorage,
+            AccountStorage.UnlockedAccount unlocked) {
+        super("E2EE Chat (Direct P2P LAN) - "
+                + (unlocked != null ? unlocked.username() : p2pUsername));
+        this.client = null;
+        this.accountStorage = accountStorage;
+        this.vaultKey = unlocked != null ? unlocked.vaultKey() : null;
+        this.decoyMode = false;
+        this.p2pOnlyMode = true;
+        this.decoyVerifiedPeers = Map.of();
+        this.session = unlocked != null
+                ? new E2eeSession(unlocked)
+                : new E2eeSession(p2pUsername);
+        this.contactStore = unlocked != null
+                ? new ContactStore(session.getUserId(), unlocked.contacts())
+                : new ContactStore(session.getUserId());
+        if (unlocked != null) {
+            for (Map.Entry<String, List<AccountStorage.StoredMessage>> entry
+                    : unlocked.roomHistories().entrySet()) {
+                this.roomHistories.put(entry.getKey(), new ArrayList<>(entry.getValue()));
+            }
+            if (unlocked.receivedShares() != null) {
+                this.receivedShares.addAll(unlocked.receivedShares());
+            }
+        }
+        this.persistExecutor = accountStorage != null
+                ? Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "e2ee-vault-persist");
+                    t.setDaemon(true);
+                    return t;
+                })
+                : null;
+        this.fileSendExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "e2ee-file-send");
+            t.setDaemon(true);
+            return t;
+        });
+        this.currentRoom = "";
+        this.whiteboardPanel = new WhiteboardPanel(this::sendWhiteboardPayload);
+        this.codePadPanel = new CodePadPanel(session.getUserId(), this::sendCodePadState);
+        this.inspectorDialog = new ServerInspectorDialog(this);
+        this.keyChangeBanner = createKeyChangeBanner();
+        this.sidebarPanel = createSidebarPanel(accountStorage != null, false, true);
+        this.p2pTransport = new P2PPeerTransport(session, 0);
+
+        statusLabel.setText("P2P LAN Mode (No Server)");
+        statusLabel.setForeground(DarkTheme.SUCCESS_FG);
+        startP2pServices(true);
+        initWindowLayoutAndTimers();
+        SwingUtilities.invokeLater(() -> {
+            appendSystem("Direct P2P LAN Mode active (no central server). Listening on TCP port "
+                    + p2pTransport.getListenPort()
+                    + ". Open 'LAN / P2P' to pick a discovered peer or connect by IP.");
+            openP2pDialog();
+        });
     }
 
     public ChatFrame(
@@ -162,6 +235,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         this.accountStorage = accountStorage;
         this.vaultKey = unlocked != null ? unlocked.vaultKey() : null;
         this.decoyMode = false;
+        this.p2pOnlyMode = false;
         this.decoyVerifiedPeers = Map.of();
         this.session = unlocked != null
                 ? new E2eeSession(unlocked)
@@ -191,15 +265,19 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             return t;
         });
         this.currentRoom = initialRoom == null ? "" : initialRoom.trim();
-        if (!this.currentRoom.isEmpty() && !this.currentRoom.startsWith("dm:")) {
+        if (!this.currentRoom.isEmpty()
+                && !this.currentRoom.startsWith("dm:")
+                && !this.currentRoom.startsWith("p2p:")) {
             this.joinedGroupRooms.add(this.currentRoom);
         }
         this.whiteboardPanel = new WhiteboardPanel(this::sendWhiteboardPayload);
         this.codePadPanel = new CodePadPanel(session.getUserId(), this::sendCodePadState);
         this.inspectorDialog = new ServerInspectorDialog(this);
         this.keyChangeBanner = createKeyChangeBanner();
-        this.sidebarPanel = createSidebarPanel(accountStorage != null);
+        this.sidebarPanel = createSidebarPanel(accountStorage != null, true, true);
+        this.p2pTransport = new P2PPeerTransport(session, 0);
 
+        startP2pServices(false);
         initWindowLayoutAndTimers();
         client.addListener(this);
         joinInitialRooms();
@@ -225,7 +303,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         });
     }
 
-    private SidebarPanel createSidebarPanel(boolean contactsEnabled) {
+    private SidebarPanel createSidebarPanel(
+            boolean contactsEnabled, boolean groupsEnabled, boolean p2pEnabled) {
         return new SidebarPanel(new SidebarPanel.Actions() {
             @Override
             public void onSelectRoom(String roomId) {
@@ -256,7 +335,19 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             public void onLeaveGroupRoom(String roomId) {
                 handleLeaveGroupRoom(roomId);
             }
-        }, contactsEnabled);
+
+            @Override
+            public void onOpenP2pDialog() {
+                openP2pDialog();
+            }
+
+            @Override
+            public void onDisconnectP2pPeer(String username) {
+                if (p2pTransport != null) {
+                    p2pTransport.disconnectPeer(username);
+                }
+            }
+        }, contactsEnabled, groupsEnabled, p2pEnabled);
     }
 
     private void initWindowLayoutAndTimers() {
@@ -332,15 +423,26 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
 
         updateRoomHeaderLabel();
         roomLabel.setFont(DarkTheme.UI_FONT_BOLD);
+        directP2pBadge.setOpaque(true);
+        directP2pBadge.setBackground(DarkTheme.SUCCESS_BG);
+        directP2pBadge.setForeground(DarkTheme.SUCCESS_FG);
+        directP2pBadge.setFont(DarkTheme.UI_FONT_BOLD);
+        directP2pBadge.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(DarkTheme.SUCCESS_FG, 1),
+                BorderFactory.createEmptyBorder(2, 8, 2, 8)));
+        directP2pBadge.setVisible(false);
         statusLabel.setForeground(DarkTheme.TEXT_MUTED);
 
-        JPanel leftHeader = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 0));
+        JPanel leftHeader = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
         leftHeader.setBackground(DarkTheme.BG_SURFACE);
         leftHeader.add(roomLabel);
+        leftHeader.add(directP2pBadge);
         leftHeader.add(statusLabel);
 
         JPanel rightHeader = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         rightHeader.setBackground(DarkTheme.BG_SURFACE);
+        DarkTheme.styleButton(p2pButton, DarkTheme.ButtonStyle.SECONDARY);
+        p2pButton.addActionListener(e -> openP2pDialog());
         DarkTheme.styleButton(groupVaultButton, DarkTheme.ButtonStyle.SECONDARY);
         groupVaultButton.addActionListener(e -> openGroupVaultDialog());
         DarkTheme.styleButton(settingsButton, DarkTheme.ButtonStyle.SECONDARY);
@@ -352,15 +454,19 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             inspectorDialog.toFront();
         });
         JButton disconnectBtn = new JButton(
-                (accountStorage != null || decoyMode) ? "Log Out" : "Disconnect");
+                p2pOnlyMode
+                        ? "Exit P2P"
+                        : ((accountStorage != null || decoyMode) ? "Log Out" : "Disconnect"));
         DarkTheme.styleButton(disconnectBtn, DarkTheme.ButtonStyle.DANGER);
         disconnectBtn.addActionListener(e -> {
-            shutdownClientAndVault(accountStorage != null);
+            shutdownClientAndVault(accountStorage != null && client != null);
             dispose();
-            if (decoyMode) {
+            if (decoyMode || client == null) {
                 new LoginFrame().setVisible(true);
             } else if (accountStorage != null) {
-                String fallbackRoom = currentRoom.startsWith("dm:") || currentRoom.isEmpty()
+                String fallbackRoom = currentRoom.startsWith("dm:")
+                        || currentRoom.startsWith("p2p:")
+                        || currentRoom.isEmpty()
                         ? "general"
                         : currentRoom;
                 new LoginFrame(client.getHost(), String.valueOf(client.getPort()), fallbackRoom)
@@ -369,6 +475,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 new ConnectFrame().setVisible(true);
             }
         });
+        if (!decoyMode) {
+            rightHeader.add(p2pButton);
+        }
         rightHeader.add(groupVaultButton);
         if (accountStorage != null || decoyMode) {
             rightHeader.add(settingsButton);
@@ -509,9 +618,22 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private void updateRoomHeaderLabel() {
         String userLabel = session.getDisplayName();
         if (currentRoom == null || currentRoom.isEmpty()) {
-            roomLabel.setText("User: " + userLabel + "   |   No room selected");
+            directP2pBadge.setVisible(p2pOnlyMode);
+            if (p2pOnlyMode && p2pTransport != null) {
+                roomLabel.setText("User: " + userLabel
+                        + "   |   LAN TCP Port: " + p2pTransport.getListenPort());
+            } else {
+                roomLabel.setText("User: " + userLabel + "   |   No room selected");
+            }
             return;
         }
+        String p2pPeer = Envelope.getP2pPeerFromRoomId(currentRoom, session.getUserId());
+        if (p2pPeer != null) {
+            directP2pBadge.setVisible(true);
+            roomLabel.setText("User: " + userLabel + "   |   Direct P2P: " + p2pPeer);
+            return;
+        }
+        directP2pBadge.setVisible(false);
         String dmPeer = ContactStore.getDmPeerFromRoomId(currentRoom, session.getUserId());
         if (dmPeer != null) {
             roomLabel.setText("User: " + userLabel + "   |   Direct chat: " + dmPeer);
@@ -525,7 +647,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         currentRoom = target;
         if (!target.isEmpty()) {
             unreadByRoom.remove(target);
-            if (!target.startsWith("dm:") && !joinedGroupRooms.contains(target)) {
+            if (!target.startsWith("dm:")
+                    && !target.startsWith("p2p:")
+                    && !joinedGroupRooms.contains(target)) {
                 joinedGroupRooms.add(target);
                 if (client != null) {
                     try {
@@ -554,7 +678,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         fileTransferPanel.setCurrentRoom(target);
         transcriptPane.clearTranscript();
         if (target.isEmpty()) {
-            appendSystem("Select a contact on the left or join a group room to start chatting.");
+            appendSystem(p2pOnlyMode
+                    ? "Open 'LAN / P2P' to discover a LAN peer or enter an IP:Port to start chatting."
+                    : "Select a contact on the left or join a group room to start chatting.");
         } else {
             renderHistoryForRoom(target);
         }
@@ -664,7 +790,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void handleJoinGroupRoom(String roomId) {
-        if (!Envelope.isValidRoomId(roomId) || roomId.startsWith("dm:")) {
+        if (!Envelope.isValidRoomId(roomId) || roomId.startsWith("dm:") || roomId.startsWith("p2p:")) {
             return;
         }
         if (client == null) {
@@ -722,14 +848,22 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         if (currentRoom == null || currentRoom.isEmpty()) {
             return;
         }
-        String dmPeer = ContactStore.getDmPeerFromRoomId(currentRoom, session.getUserId());
-        if (dmPeer != null && !isDmPeerOnline(currentRoom, dmPeer)) {
-            appendSystem("Cannot send: " + dmPeer + " is offline.");
-            return;
-        }
-        if (client == null || !client.isConnected()) {
-            appendSystem("Cannot send: offline.");
-            return;
+        String p2pPeer = Envelope.getP2pPeerFromRoomId(currentRoom, session.getUserId());
+        if (p2pPeer != null) {
+            if (!isRoomTransportConnected(currentRoom)) {
+                appendSystem("Cannot send: Direct P2P peer '" + p2pPeer + "' is disconnected.");
+                return;
+            }
+        } else {
+            String dmPeer = ContactStore.getDmPeerFromRoomId(currentRoom, session.getUserId());
+            if (dmPeer != null && !isDmPeerOnline(currentRoom, dmPeer)) {
+                appendSystem("Cannot send: " + dmPeer + " is offline.");
+                return;
+            }
+            if (client == null || !client.isConnected()) {
+                appendSystem("Cannot send: offline.");
+                return;
+            }
         }
         String text = messageArea.getText();
         if (text == null || text.isBlank()) {
@@ -757,7 +891,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             if (expiresAt > 0L) {
                 byte[] utf8 = trimmed.getBytes(StandardCharsets.UTF_8);
                 Envelope env = session.encryptTextBytes(currentRoom, utf8, currentRoomMembers, expiresAt);
-                client.sendEnvelope(env);
+                sendEnvelopeForRoom(currentRoom, env);
                 messageArea.setText("");
                 long renderNow = System.currentTimeMillis();
                 EphemeralMessageManager.EphemeralEntry entry = ephemeralManager.addMessage(
@@ -773,9 +907,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 }
             } else {
                 Envelope env = session.encryptText(currentRoom, trimmed, currentRoomMembers, 0L);
-                client.sendEnvelope(env);
+                sendEnvelopeForRoom(currentRoom, env);
                 messageArea.setText("");
-                appendChat(env.getTs(), client.getDisplayName() + " (you)", true, trimmed);
+                appendChat(env.getTs(), session.getDisplayName() + " (you)", true, trimmed);
                 recordAndPersistMessage(currentRoom, new AccountStorage.StoredMessage(
                         session.getUserId(), trimmed, env.getTs(), true, 0L));
             }
@@ -808,6 +942,36 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         return users != null && users.contains(dmPeer);
     }
 
+    private static boolean isP2pRoom(String roomId) {
+        return roomId != null && Envelope.parseP2pRoomId(roomId) != null;
+    }
+
+    private boolean isRoomTransportConnected(String roomId) {
+        if (decoyMode || roomId == null || roomId.isEmpty()) {
+            return false;
+        }
+        String p2pPeer = Envelope.getP2pPeerFromRoomId(roomId, session.getUserId());
+        if (p2pPeer != null) {
+            return p2pTransport != null && p2pTransport.isPeerConnected(p2pPeer);
+        }
+        return client != null && client.isConnected();
+    }
+
+    private void sendEnvelopeForRoom(String roomId, Envelope envelope) throws IOException {
+        String p2pPeer = Envelope.getP2pPeerFromRoomId(roomId, session.getUserId());
+        if (p2pPeer != null) {
+            if (p2pTransport == null) {
+                throw new IOException("P2P transport is not initialized.");
+            }
+            p2pTransport.sendEnvelopeToPeer(p2pPeer, envelope);
+            return;
+        }
+        if (client == null) {
+            throw new IOException("Server client is not connected.");
+        }
+        client.sendEnvelope(envelope);
+    }
+
     private void refreshAllUi() {
         refreshSecurityUi();
         refreshOfflineBannerAndComposer();
@@ -823,6 +987,33 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             sendFileButton.setEnabled(false);
             whiteboardPanel.setRoomAndInteractive("", false);
             codePadPanel.setRoomAndInteractive("", false);
+            return;
+        }
+        String p2pPeer = Envelope.getP2pPeerFromRoomId(currentRoom, session.getUserId());
+        if (p2pPeer != null) {
+            boolean connected = isRoomTransportConnected(currentRoom);
+            if (!connected) {
+                offlineBanner.setText("Direct P2P peer '" + p2pPeer
+                        + "' is disconnected. Reconnect via LAN / P2P to send messages.");
+                offlineBanner.setVisible(true);
+                messageArea.setEnabled(false);
+                timerCombo.setEnabled(false);
+                sendButton.setEnabled(false);
+                sendFileButton.setEnabled(false);
+                whiteboardPanel.setRoomAndInteractive(currentRoom, false);
+                codePadPanel.setRoomAndInteractive(currentRoom, false);
+                revalidate();
+                return;
+            }
+            offlineBanner.setVisible(false);
+            messageArea.setEnabled(true);
+            timerCombo.setEnabled(true);
+            sendButton.setEnabled(true);
+            sendFileButton.setEnabled(
+                    !session.isPeerBlocked(p2pPeer) && session.getKeybook().contains(p2pPeer));
+            whiteboardPanel.setRoomAndInteractive(currentRoom, true);
+            codePadPanel.setRoomAndInteractive(currentRoom, true);
+            revalidate();
             return;
         }
         String dmPeer = ContactStore.getDmPeerFromRoomId(currentRoom, session.getUserId());
@@ -873,9 +1064,30 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                     peer, dmRoom, online, unread, pinned, verified, blocked));
         }
 
+        Set<String> allP2pRooms = new LinkedHashSet<>(p2pPeersByRoom.keySet());
+        for (String roomId : roomHistories.keySet()) {
+            if (isP2pRoom(roomId)) {
+                allP2pRooms.add(roomId);
+            }
+        }
+        List<SidebarPanel.P2pPeerEntry> p2pEntries = new ArrayList<>();
+        for (String p2pRoom : allP2pRooms) {
+            String peer = Envelope.getP2pPeerFromRoomId(p2pRoom, session.getUserId());
+            if (peer == null) {
+                continue;
+            }
+            boolean connected = p2pTransport != null && p2pTransport.isPeerConnected(peer);
+            int unread = unreadByRoom.getOrDefault(p2pRoom, 0);
+            boolean pinned = session.getKeybook().contains(peer);
+            boolean verified = session.isPeerVerified(peer);
+            boolean blocked = session.isPeerBlocked(peer);
+            p2pEntries.add(new SidebarPanel.P2pPeerEntry(
+                    peer, p2pRoom, connected, unread, pinned, verified, blocked));
+        }
+
         Set<String> allGroups = new LinkedHashSet<>(joinedGroupRooms);
         for (String roomId : roomHistories.keySet()) {
-            if (!roomId.startsWith("dm:")) {
+            if (!roomId.startsWith("dm:") && !roomId.startsWith("p2p:")) {
                 allGroups.add(roomId);
             }
         }
@@ -887,7 +1099,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                     joinedGroupRooms.contains(roomId)));
         }
 
-        sidebarPanel.updateState(contactEntries, groupEntries, currentRoom);
+        sidebarPanel.updateState(contactEntries, p2pEntries, groupEntries, currentRoom);
     }
 
     private void refreshSecurityUi() {
@@ -906,8 +1118,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 verifiedInRoom++;
             }
         }
-        StringBuilder sb = new StringBuilder(
-                "E2EE Active (RSA-2048 OAEP + AES-256-GCM + ECDSA P-256)   |   Room peers: ");
+        String prefix = isP2pRoom(currentRoom)
+                ? "Direct P2P E2EE Active (No Server - RSA-2048 OAEP + AES-256-GCM + ECDSA P-256)"
+                : "E2EE Active (RSA-2048 OAEP + AES-256-GCM + ECDSA P-256)";
+        StringBuilder sb = new StringBuilder(prefix + "   |   Room peers: ");
         sb.append(pinnedInRoom).append(" pinned, ").append(verifiedInRoom).append(" verified");
         if (blockedInRoom > 0) {
             sb.append(", ").append(blockedInRoom).append(" BLOCKED");
@@ -1016,11 +1230,19 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             appendSystem("Accepted new public keys for '" + peerId + "' (verified badge reset).");
             persistTrustState();
             refreshAllUi();
-            if (client.isConnected()) {
+            if (client != null && client.isConnected()) {
                 for (Map.Entry<String, List<String>> entry : presenceByRoom.entrySet()) {
                     if (entry.getValue().contains(peerId)) {
                         sendHelloForRoom(entry.getKey());
                     }
+                }
+            }
+            if (p2pTransport != null && p2pTransport.isPeerConnected(peerId)) {
+                try {
+                    p2pTransport.sendHelloToPeer(
+                            peerId, Envelope.getP2pRoomId(session.getUserId(), peerId));
+                } catch (GeneralSecurityException | IOException ex) {
+                    appendSystem("Failed to resend P2P hello to '" + peerId + "': " + ex.getMessage());
                 }
             }
         }
@@ -1126,159 +1348,170 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         SwingUtilities.invokeLater(() -> {
             inspectorDialog.recordFrame("IN ", envelope, rawPayload.length);
             E2eeSession.IncomingResult result = session.processIncoming(envelope);
-            if (result instanceof E2eeSession.PeerPinned pinned) {
-                if (currentRoom.equals(pinned.roomId())) {
-                    currentRoomMembers.add(pinned.userId());
-                    if (!membersModel.contains(pinned.userId())) {
-                        membersModel.addElement(pinned.userId());
-                    }
-                    appendSystem("Pinned E2EE public keys for '" + pinned.userId() + "'");
+            handleIncomingResult(envelope, result, false);
+        });
+    }
+
+    private void handleIncomingResult(
+            Envelope envelope, E2eeSession.IncomingResult result, boolean isP2p) {
+        if (result instanceof E2eeSession.PeerPinned pinned) {
+            String targetRoom = isP2p
+                    ? Envelope.getP2pRoomId(session.getUserId(), pinned.userId())
+                    : pinned.roomId();
+            if (currentRoom.equals(targetRoom)) {
+                currentRoomMembers.add(pinned.userId());
+                if (!membersModel.contains(pinned.userId())) {
+                    membersModel.addElement(pinned.userId());
                 }
-                persistTrustState();
-                persistReplayCache();
-                refreshAllUi();
-                if (pinned.shouldReplyHello()) {
-                    sendHelloForRoom(pinned.roomId());
-                }
-            } else if (result instanceof E2eeSession.PeerAlreadyPinned existing) {
-                if (currentRoom.equals(existing.roomId())) {
-                    currentRoomMembers.add(existing.userId());
-                }
-                persistReplayCache();
-                refreshAllUi();
-                if (existing.shouldReplyHello()) {
-                    sendHelloForRoom(existing.roomId());
-                }
-            } else if (result instanceof E2eeSession.KeyChanged changed) {
-                persistReplayCache();
-                refreshAllUi();
-                appendSystem("SECURITY WARNING: '" + changed.event().userId()
-                        + "' in '" + changed.roomId()
-                        + "' announced keys that do not match trusted/directory keys! Peer is now BLOCKED.");
-            } else if (result instanceof E2eeSession.TextMessage msg) {
-                if (msg.expiresAt() > 0L) {
-                    long nowMs = System.currentTimeMillis();
-                    byte[] utf8 = msg.text().getBytes(StandardCharsets.UTF_8);
-                    EphemeralMessageManager.EphemeralEntry entry = ephemeralManager.addMessage(
-                            msg.roomId(),
-                            msg.from(),
-                            false,
-                            utf8,
-                            msg.ts(),
-                            msg.expiresAt(),
-                            nowMs);
-                    if (entry != null) {
-                        if (currentRoom.equals(msg.roomId())) {
-                            transcriptPane.appendEphemeralChatMessage(entry, nowMs);
-                        } else {
-                            unreadByRoom.merge(msg.roomId(), 1, Integer::sum);
-                            refreshSidebar();
-                        }
-                    }
-                } else {
-                    recordAndPersistMessage(msg.roomId(), new AccountStorage.StoredMessage(
-                            msg.from(), msg.text(), msg.ts(), false, 0L));
+                appendSystem("Pinned E2EE public keys for '" + pinned.userId() + "'");
+            }
+            persistTrustState();
+            persistReplayCache();
+            refreshAllUi();
+            if (!isP2p && pinned.shouldReplyHello()) {
+                sendHelloForRoom(pinned.roomId());
+            }
+        } else if (result instanceof E2eeSession.PeerAlreadyPinned existing) {
+            String targetRoom = isP2p
+                    ? Envelope.getP2pRoomId(session.getUserId(), existing.userId())
+                    : existing.roomId();
+            if (currentRoom.equals(targetRoom)) {
+                currentRoomMembers.add(existing.userId());
+            }
+            persistReplayCache();
+            refreshAllUi();
+            if (!isP2p && existing.shouldReplyHello()) {
+                sendHelloForRoom(existing.roomId());
+            }
+        } else if (result instanceof E2eeSession.KeyChanged changed) {
+            persistReplayCache();
+            refreshAllUi();
+            appendSystem("SECURITY WARNING: '" + changed.event().userId()
+                    + "' in '" + changed.roomId()
+                    + "' announced keys that do not match trusted/directory keys! Peer is now BLOCKED.");
+        } else if (result instanceof E2eeSession.TextMessage msg) {
+            if (msg.expiresAt() > 0L) {
+                long nowMs = System.currentTimeMillis();
+                byte[] utf8 = msg.text().getBytes(StandardCharsets.UTF_8);
+                EphemeralMessageManager.EphemeralEntry entry = ephemeralManager.addMessage(
+                        msg.roomId(),
+                        msg.from(),
+                        false,
+                        utf8,
+                        msg.ts(),
+                        msg.expiresAt(),
+                        nowMs);
+                if (entry != null) {
                     if (currentRoom.equals(msg.roomId())) {
-                        appendChat(msg.ts(), msg.from(), false, msg.text());
+                        transcriptPane.appendEphemeralChatMessage(entry, nowMs);
                     } else {
                         unreadByRoom.merge(msg.roomId(), 1, Integer::sum);
                         refreshSidebar();
                     }
                 }
-                persistReplayCache();
-            } else if (result instanceof E2eeSession.KeyShareMessage shareMsg) {
-                GroupVault.KeySharePayload p = shareMsg.payload();
-                boolean duplicate = receivedShares.stream().anyMatch(existing ->
-                        existing.vaultId().equals(p.vaultId())
-                                && existing.shareIndex() == p.shareIndex()
-                                && existing.from().equals(shareMsg.from()));
-                if (!duplicate) {
-                    String id = p.vaultId() + ":" + p.shareIndex() + ":" + shareMsg.from()
-                            + ":" + shareMsg.ts();
-                    receivedShares.add(new AccountStorage.ReceivedShare(
-                            id,
-                            p.vaultId(),
-                            p.shareIndex(),
-                            p.threshold(),
-                            p.total(),
-                            shareMsg.from(),
-                            p.share(),
-                            shareMsg.ts()));
-                    persistReceivedShares();
-                }
-                persistReplayCache();
-                if (currentRoom.equals(shareMsg.roomId())) {
-                    appendSystem("Received Group Vault share " + p.shareIndex() + "/" + p.total()
-                            + " (threshold " + p.threshold() + ") for vault " + p.vaultId()
-                            + " from '" + shareMsg.from() + "'. Open Group Vault to view or unlock.");
+            } else {
+                recordAndPersistMessage(msg.roomId(), new AccountStorage.StoredMessage(
+                        msg.from(), msg.text(), msg.ts(), false, 0L));
+                if (currentRoom.equals(msg.roomId())) {
+                    appendChat(msg.ts(), msg.from(), false, msg.text());
                 } else {
-                    unreadByRoom.merge(shareMsg.roomId(), 1, Integer::sum);
+                    unreadByRoom.merge(msg.roomId(), 1, Integer::sum);
                     refreshSidebar();
                 }
-                if (groupVaultDialog != null && groupVaultDialog.isDisplayable()) {
-                    groupVaultDialog.refreshReceivedShares();
-                }
-            } else if (result instanceof E2eeSession.FileChunkMessage fc) {
-                FileTransferManager.IngestResult ingest =
-                        fileTransferManager.ingestChunk(fc.roomId(), fc.from(), fc.chunk());
-                switch (ingest.status()) {
-                    case PROGRESS -> fileTransferPanel.updateIncomingProgress(
+            }
+            persistReplayCache();
+        } else if (result instanceof E2eeSession.KeyShareMessage shareMsg) {
+            GroupVault.KeySharePayload p = shareMsg.payload();
+            boolean duplicate = receivedShares.stream().anyMatch(existing ->
+                    existing.vaultId().equals(p.vaultId())
+                            && existing.shareIndex() == p.shareIndex()
+                            && existing.from().equals(shareMsg.from()));
+            if (!duplicate) {
+                String id = p.vaultId() + ":" + p.shareIndex() + ":" + shareMsg.from()
+                        + ":" + shareMsg.ts();
+                receivedShares.add(new AccountStorage.ReceivedShare(
+                        id,
+                        p.vaultId(),
+                        p.shareIndex(),
+                        p.threshold(),
+                        p.total(),
+                        shareMsg.from(),
+                        p.share(),
+                        shareMsg.ts()));
+                persistReceivedShares();
+            }
+            persistReplayCache();
+            if (currentRoom.equals(shareMsg.roomId())) {
+                appendSystem("Received Group Vault share " + p.shareIndex() + "/" + p.total()
+                        + " (threshold " + p.threshold() + ") for vault " + p.vaultId()
+                        + " from '" + shareMsg.from() + "'. Open Group Vault to view or unlock.");
+            } else {
+                unreadByRoom.merge(shareMsg.roomId(), 1, Integer::sum);
+                refreshSidebar();
+            }
+            if (groupVaultDialog != null && groupVaultDialog.isDisplayable()) {
+                groupVaultDialog.refreshReceivedShares();
+            }
+        } else if (result instanceof E2eeSession.FileChunkMessage fc) {
+            FileTransferManager.IngestResult ingest =
+                    fileTransferManager.ingestChunk(fc.roomId(), fc.from(), fc.chunk());
+            switch (ingest.status()) {
+                case PROGRESS -> fileTransferPanel.updateIncomingProgress(
+                        ingest.key(),
+                        fc.roomId(),
+                        fc.from(),
+                        ingest.fileName(),
+                        ingest.receivedChunks(),
+                        ingest.totalChunks(),
+                        ingest.receivedBytes());
+                case COMPLETE -> {
+                    fileTransferPanel.completeIncoming(
                             ingest.key(),
                             fc.roomId(),
                             fc.from(),
                             ingest.fileName(),
-                            ingest.receivedChunks(),
                             ingest.totalChunks(),
-                            ingest.receivedBytes());
-                    case COMPLETE -> {
-                        fileTransferPanel.completeIncoming(
-                                ingest.key(),
-                                fc.roomId(),
-                                fc.from(),
-                                ingest.fileName(),
-                                ingest.totalChunks(),
-                                ingest.fileBytes());
-                        if (currentRoom.equals(fc.roomId())) {
-                            appendSystem("Received encrypted file '" + ingest.fileName()
-                                    + "' (" + FileTransferProtocol.formatSize(ingest.receivedBytes())
-                                    + ") from '" + fc.from() + "' (SHA-256 verified). Click Save... below.");
-                        } else {
-                            unreadByRoom.merge(fc.roomId(), 1, Integer::sum);
-                            refreshSidebar();
-                        }
-                    }
-                    case HASH_MISMATCH -> {
-                        fileTransferPanel.failTransfer(
-                                ingest.key(), fc.roomId(), fc.from(), ingest.fileName(), ingest.message());
-                        appendSystem("SECURITY WARNING: " + ingest.message()
-                                + " (" + ingest.fileName() + " from '" + fc.from() + "')");
-                    }
-                    case DISCARDED -> {
-                        fileTransferPanel.failTransfer(
-                                ingest.key(), fc.roomId(), fc.from(), ingest.fileName(), ingest.message());
-                        if (currentRoom.equals(fc.roomId())) {
-                            appendSystem("Discarded file transfer from '" + fc.from()
-                                    + "': " + ingest.message());
-                        }
-                    }
-                    case DUPLICATE -> {
-                        // Duplicate chunk ignored; existing progress stays unchanged.
+                            ingest.fileBytes());
+                    if (currentRoom.equals(fc.roomId())) {
+                        appendSystem("Received encrypted file '" + ingest.fileName()
+                                + "' (" + FileTransferProtocol.formatSize(ingest.receivedBytes())
+                                + ") from '" + fc.from() + "' (SHA-256 verified). Click Save... below.");
+                    } else {
+                        unreadByRoom.merge(fc.roomId(), 1, Integer::sum);
+                        refreshSidebar();
                     }
                 }
-                persistReplayCache();
-            } else if (result instanceof E2eeSession.WhiteboardMessage wb) {
-                whiteboardPanel.receivePayload(wb.roomId(), wb.from(), wb.payload());
-                persistReplayCache();
-            } else if (result instanceof E2eeSession.CodePadMessage cp) {
-                codePadPanel.receiveState(cp.roomId(), cp.from(), cp.state());
-                persistReplayCache();
-            } else if (result instanceof E2eeSession.Dropped dropped) {
-                if (currentRoom.equals(dropped.roomId())) {
-                    appendSystem("Dropped " + envelope.getType() + " from '" + dropped.from()
-                            + "' (" + dropped.reason() + ")");
+                case HASH_MISMATCH -> {
+                    fileTransferPanel.failTransfer(
+                            ingest.key(), fc.roomId(), fc.from(), ingest.fileName(), ingest.message());
+                    appendSystem("SECURITY WARNING: " + ingest.message()
+                            + " (" + ingest.fileName() + " from '" + fc.from() + "')");
+                }
+                case DISCARDED -> {
+                    fileTransferPanel.failTransfer(
+                            ingest.key(), fc.roomId(), fc.from(), ingest.fileName(), ingest.message());
+                    if (currentRoom.equals(fc.roomId())) {
+                        appendSystem("Discarded file transfer from '" + fc.from()
+                                + "': " + ingest.message());
+                    }
+                }
+                case DUPLICATE -> {
+                    // Duplicate chunk ignored; existing progress stays unchanged.
                 }
             }
-        });
+            persistReplayCache();
+        } else if (result instanceof E2eeSession.WhiteboardMessage wb) {
+            whiteboardPanel.receivePayload(wb.roomId(), wb.from(), wb.payload());
+            persistReplayCache();
+        } else if (result instanceof E2eeSession.CodePadMessage cp) {
+            codePadPanel.receiveState(cp.roomId(), cp.from(), cp.state());
+            persistReplayCache();
+        } else if (result instanceof E2eeSession.Dropped dropped) {
+            if (currentRoom.equals(dropped.roomId())) {
+                appendSystem("Dropped " + envelope.getType() + " from '" + dropped.from()
+                        + "' (" + dropped.reason() + ")");
+            }
+        }
     }
 
     @Override
@@ -1410,26 +1643,37 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private List<GroupVaultDialog.EligibleRecipient> collectEligibleVaultRecipients() {
-        if (client == null || !client.isConnected()) {
+        if (decoyMode) {
             return List.of();
         }
         Map<String, GroupVaultDialog.EligibleRecipient> byUser = new LinkedHashMap<>();
-        for (ContactStore.Contact contact : contactStore.listContacts()) {
-            String peer = contact.username();
-            String dmRoom = ContactStore.getDmRoomId(session.getUserId(), peer);
-            if (isDmPeerOnline(dmRoom, peer)
-                    && session.getKeybook().contains(peer)
-                    && !session.isPeerBlocked(peer)) {
-                byUser.put(peer, new GroupVaultDialog.EligibleRecipient(peer, dmRoom));
+        if (p2pTransport != null) {
+            for (P2PPeerTransport.PeerInfo peer : p2pTransport.getConnectedPeers()) {
+                if (session.getKeybook().contains(peer.userId())
+                        && !session.isPeerBlocked(peer.userId())) {
+                    byUser.put(peer.userId(),
+                            new GroupVaultDialog.EligibleRecipient(peer.userId(), peer.p2pRoomId()));
+                }
             }
         }
-        if (currentRoom != null && !currentRoom.isEmpty()) {
-            for (String member : currentRoomMembers) {
-                if (!member.equals(session.getUserId())
-                        && !byUser.containsKey(member)
-                        && session.getKeybook().contains(member)
-                        && !session.isPeerBlocked(member)) {
-                    byUser.put(member, new GroupVaultDialog.EligibleRecipient(member, currentRoom));
+        if (client != null && client.isConnected()) {
+            for (ContactStore.Contact contact : contactStore.listContacts()) {
+                String peer = contact.username();
+                String dmRoom = ContactStore.getDmRoomId(session.getUserId(), peer);
+                if (isDmPeerOnline(dmRoom, peer)
+                        && session.getKeybook().contains(peer)
+                        && !session.isPeerBlocked(peer)) {
+                    byUser.putIfAbsent(peer, new GroupVaultDialog.EligibleRecipient(peer, dmRoom));
+                }
+            }
+            if (currentRoom != null && !currentRoom.isEmpty() && !isP2pRoom(currentRoom)) {
+                for (String member : currentRoomMembers) {
+                    if (!member.equals(session.getUserId())
+                            && !byUser.containsKey(member)
+                            && session.getKeybook().contains(member)
+                            && !session.isPeerBlocked(member)) {
+                        byUser.put(member, new GroupVaultDialog.EligibleRecipient(member, currentRoom));
+                    }
                 }
             }
         }
@@ -1442,16 +1686,19 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             int total,
             List<GroupVaultDialog.ShareAssignment> assignments)
             throws GeneralSecurityException, IOException {
-        if (client == null || !client.isConnected()) {
+        if (decoyMode) {
             return List.of();
         }
         List<String> sent = new ArrayList<>();
         for (GroupVaultDialog.ShareAssignment assignment : assignments) {
+            if (!isRoomTransportConnected(assignment.roomId())) {
+                continue;
+            }
             GroupVault.KeySharePayload payload = new GroupVault.KeySharePayload(
                     vaultId, assignment.shareIndex(), threshold, total, assignment.share());
             Envelope envelope = session.encryptKeyShare(
                     assignment.roomId(), assignment.recipientUsername(), payload);
-            client.sendEnvelope(envelope);
+            sendEnvelopeForRoom(assignment.roomId(), envelope);
             sent.add(assignment.recipientUsername());
         }
         return sent;
@@ -1486,18 +1733,31 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void onSendFile() {
-        if (decoyMode || client == null || !client.isConnected() || currentRoom == null) {
+        if (decoyMode || currentRoom == null) {
             return;
         }
         String targetRoom = currentRoom;
-        String dmPeer = ContactStore.getDmPeerFromRoomId(targetRoom, session.getUserId());
+        String p2pPeer = Envelope.getP2pPeerFromRoomId(targetRoom, session.getUserId());
+        String dmPeer = p2pPeer != null
+                ? p2pPeer
+                : ContactStore.getDmPeerFromRoomId(targetRoom, session.getUserId());
         if (dmPeer == null) {
             appendSystem("Encrypted file sharing is only available in direct chats.");
             return;
         }
-        if (!isDmPeerOnline(targetRoom, dmPeer)) {
-            appendSystem("Cannot send file: " + dmPeer + " is offline.");
-            return;
+        if (p2pPeer != null) {
+            if (!isRoomTransportConnected(targetRoom)) {
+                appendSystem("Cannot send file: Direct P2P peer '" + dmPeer + "' is disconnected.");
+                return;
+            }
+        } else {
+            if (client == null || !client.isConnected()) {
+                return;
+            }
+            if (!isDmPeerOnline(targetRoom, dmPeer)) {
+                appendSystem("Cannot send file: " + dmPeer + " is offline.");
+                return;
+            }
         }
         if (session.isPeerBlocked(dmPeer)) {
             appendSystem("Cannot send file: '" + dmPeer + "' is BLOCKED due to key change.");
@@ -1541,12 +1801,12 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
 
                 long sentBytes = 0L;
                 for (int i = 0; i < totalChunks; i++) {
-                    if (!client.isConnected() || Thread.currentThread().isInterrupted()) {
+                    if (!isRoomTransportConnected(targetRoom) || Thread.currentThread().isInterrupted()) {
                         throw new IOException("Disconnected during file transfer");
                     }
                     FileTransferProtocol.FileChunk chunk = prepared.chunks().get(i);
                     Envelope env = session.encryptFileChunk(targetRoom, dmPeer, chunk);
-                    client.sendEnvelope(env);
+                    sendEnvelopeForRoom(targetRoom, env);
                     sentBytes += chunk.data().length;
                     int sentCount = i + 1;
                     long bytesSnapshot = sentBytes;
@@ -1587,7 +1847,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void sendWhiteboardPayload(String roomId, WhiteboardCodec.Payload payload) {
-        if (decoyMode || client == null || !client.isConnected() || roomId == null || roomId.isEmpty()) {
+        if (decoyMode || roomId == null || roomId.isEmpty() || !isRoomTransportConnected(roomId)) {
             return;
         }
         Collection<String> members = resolveRoomMembers(roomId);
@@ -1596,14 +1856,14 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
         try {
             Envelope env = session.encryptWhiteboard(roomId, payload, members);
-            client.sendEnvelope(env);
+            sendEnvelopeForRoom(roomId, env);
         } catch (GeneralSecurityException | IOException ex) {
             appendSystem("Whiteboard sync failed: " + ex.getMessage());
         }
     }
 
     private void sendCodePadState(String roomId, CodePadCodec.CodePadState state) {
-        if (decoyMode || client == null || !client.isConnected() || roomId == null || roomId.isEmpty()) {
+        if (decoyMode || roomId == null || roomId.isEmpty() || !isRoomTransportConnected(roomId)) {
             return;
         }
         Collection<String> members = resolveRoomMembers(roomId);
@@ -1612,7 +1872,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
         try {
             Envelope env = session.encryptCodePad(roomId, state, members);
-            client.sendEnvelope(env);
+            sendEnvelopeForRoom(roomId, env);
         } catch (GeneralSecurityException | IOException ex) {
             appendSystem("Code pad sync failed: " + ex.getMessage());
         }
@@ -1624,6 +1884,113 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             return present;
         }
         return roomId.equals(currentRoom) ? currentRoomMembers : List.of();
+    }
+
+    private void startP2pServices(boolean startDiscoveryNow) {
+        if (p2pTransport == null) {
+            return;
+        }
+        p2pTransport.addListener(new P2pEventsHandler());
+        try {
+            p2pTransport.start();
+            if (startDiscoveryNow) {
+                ensureLanDiscoveryStarted();
+            }
+        } catch (IOException ex) {
+            SwingUtilities.invokeLater(() -> appendSystem("Failed to start P2P listener: " + ex.getMessage()));
+        }
+    }
+
+    private void ensureLanDiscoveryStarted() {
+        if (decoyMode || p2pTransport == null || !p2pTransport.isRunning()) {
+            return;
+        }
+        if (lanDiscovery == null) {
+            lanDiscovery = new LanDiscovery(
+                    session.getUserId(),
+                    session.getDisplayName(),
+                    session.getRsaKeyPair(),
+                    session.getEcdsaKeyPair(),
+                    p2pTransport.getListenPort());
+        }
+        if (!lanDiscovery.isRunning()) {
+            lanDiscovery.start();
+        }
+    }
+
+    private void openP2pDialog() {
+        if (decoyMode || p2pTransport == null) {
+            return;
+        }
+        ensureLanDiscoveryStarted();
+        if (p2pDialog != null && p2pDialog.isDisplayable()) {
+            p2pDialog.refreshLocalInfo();
+            p2pDialog.refreshLists();
+            p2pDialog.setVisible(true);
+            p2pDialog.toFront();
+            return;
+        }
+        p2pDialog = new P2PConnectDialog(
+                this,
+                p2pTransport,
+                lanDiscovery,
+                roomId -> SwingUtilities.invokeLater(() -> selectRoom(roomId)));
+        p2pDialog.setVisible(true);
+    }
+
+    private final class P2pEventsHandler implements P2PPeerTransport.Listener {
+        @Override
+        public void onPeerConnected(P2PPeerTransport.PeerInfo peer) {
+            SwingUtilities.invokeLater(() -> {
+                p2pPeersByRoom.put(peer.p2pRoomId(), peer);
+                presenceByRoom.put(peer.p2pRoomId(), List.of(session.getUserId(), peer.userId()));
+                if (currentRoom.equals(peer.p2pRoomId()) || currentRoom.isEmpty()) {
+                    selectRoom(peer.p2pRoomId());
+                    appendSystem("Direct P2P connection established with '" + peer.userId()
+                            + "' (" + peer.remoteHost() + ":" + peer.remotePort()
+                            + ") — bypassing central server.");
+                } else {
+                    refreshAllUi();
+                }
+            });
+        }
+
+        @Override
+        public void onPeerDisconnected(P2PPeerTransport.PeerInfo peer, String reason) {
+            SwingUtilities.invokeLater(() -> {
+                presenceByRoom.remove(peer.p2pRoomId());
+                if (currentRoom.equals(peer.p2pRoomId())) {
+                    currentRoomMembers.clear();
+                    membersModel.clear();
+                    appendSystem("Direct P2P peer '" + peer.userId() + "' disconnected: " + reason);
+                }
+                refreshAllUi();
+            });
+        }
+
+        @Override
+        public void onEnvelope(
+                P2PPeerTransport.PeerInfo peer,
+                Envelope envelope,
+                byte[] rawPayload,
+                E2eeSession.IncomingResult result) {
+            SwingUtilities.invokeLater(() -> {
+                inspectorDialog.recordFrame("P2P", envelope, rawPayload.length);
+                handleIncomingResult(envelope, result, true);
+            });
+        }
+
+        @Override
+        public void onEnvelopeSent(
+                P2PPeerTransport.PeerInfo peer, Envelope envelope, byte[] rawPayload) {
+            SwingUtilities.invokeLater(() ->
+                    inspectorDialog.recordFrame("P2P>", envelope, rawPayload.length));
+        }
+
+        @Override
+        public void onError(String message) {
+            SwingUtilities.invokeLater(() -> appendSystem("P2P error: " + message));
+        }
     }
 
     private void shutdownClientAndVault(boolean logout) {
@@ -1639,6 +2006,15 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         inspectorDialog.dispose();
         if (groupVaultDialog != null) {
             groupVaultDialog.dispose();
+        }
+        if (p2pDialog != null) {
+            p2pDialog.dispose();
+        }
+        if (lanDiscovery != null) {
+            lanDiscovery.close();
+        }
+        if (p2pTransport != null) {
+            p2pTransport.close();
         }
         if (client != null) {
             if (logout) {
