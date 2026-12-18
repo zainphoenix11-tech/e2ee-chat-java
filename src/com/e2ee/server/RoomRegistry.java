@@ -144,13 +144,16 @@ public final class RoomRegistry {
     /**
      * Forwards the exact original frame bytes to every other member in {@code roomId}.
      * Never echoes back to {@code sender}, and silently drops envelopes for unjoined rooms.
+     *
+     * @return number of live peer recipients forwarded to, or {@code -1} if {@code sender} has not
+     *     joined {@code roomId}
      */
-    public void forwardEnvelope(ClientHandler sender, String roomId, byte[] rawPayload) {
+    public int forwardEnvelope(ClientHandler sender, String roomId, byte[] rawPayload) {
         List<ClientHandler> peers;
         synchronized (this) {
             Set<ClientHandler> room = rooms.get(roomId);
             if (room == null || !room.contains(sender)) {
-                return;
+                return -1;
             }
             peers = new ArrayList<>(room.size());
             for (ClientHandler member : room) {
@@ -163,6 +166,7 @@ public final class RoomRegistry {
         for (ClientHandler peer : peers) {
             peer.sendRawFrame(rawPayload);
         }
+        return peers.size();
     }
 
     public synchronized int getRoomCount() {

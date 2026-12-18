@@ -119,7 +119,10 @@ public final class ClientHandler implements Runnable {
                 // Drop spoofed 'from' frames silently without forwarding.
                 return;
             }
-            registry.forwardEnvelope(this, header.roomId(), payload);
+            int delivered = registry.forwardEnvelope(this, header.roomId(), payload);
+            if (delivered == 0 && server.isAuthRequired() && server.getMailboxStore() != null) {
+                maybeQueueOfflineDm(header, payload);
+            }
         }
     }
 
@@ -163,6 +166,14 @@ public final class ClientHandler implements Runnable {
             }
             if (Control.OP_REPLACE_KEYS.equals(op)) {
                 handleReplaceKeys(control);
+                return;
+            }
+            if (Control.OP_READY.equals(op)) {
+                handleReady(control);
+                return;
+            }
+            if (Control.OP_MAILBOX_ACK.equals(op)) {
+                handleMailboxAck(control);
                 return;
             }
         }
@@ -353,6 +364,75 @@ public final class ClientHandler implements Runnable {
         }
     }
 
+    private void maybeQueueOfflineDm(Envelope.RoutingHeader header, byte[] payload) {
+        String recipient = Envelope.getDmPeerFromRoomId(header.roomId(), header.from());
+        if (recipient == null || !OfflineMailboxStore.isEligibleType(header.type())) {
+            return;
+        }
+        if (server.getAccountStore().getPublicKeys(recipient) == null) {
+            return;
+        }
+        try {
+            OfflineMailboxStore.EnqueueResult result = server.getMailboxStore().enqueue(
+                    header.from(), recipient, header.roomId(), header.type(), payload);
+            switch (result.status()) {
+                case QUEUED -> sendRawFrame(Control.mailboxQueued(
+                        header.roomId(),
+                        recipient,
+                        header.type(),
+                        result.item().expiresAtMs()).toPayload());
+                case RECIPIENT_COUNT_LIMIT, RECIPIENT_BYTES_LIMIT, PAIR_COUNT_LIMIT ->
+                        sendRawFrame(Control.error("mailbox-full", header.roomId()).toPayload());
+                case UNSUPPORTED_TYPE, INVALID_DM -> {
+                    // Ignored.
+                }
+            }
+        } catch (IOException e) {
+            sendRawFrame(Control.error("mailbox-error", header.roomId()).toPayload());
+        }
+    }
+
+    private void handleReady(Control control) {
+        String reqId = control.get("reqId");
+        OfflineMailboxStore store = server.getMailboxStore();
+        if (store == null) {
+            sendRawFrame(Control.mailboxSyncStart(reqId, 0).toPayload());
+            sendRawFrame(Control.mailboxSyncDone(reqId, 0).toPayload());
+            return;
+        }
+        try {
+            java.util.List<OfflineMailboxStore.MailboxItem> items =
+                    store.getPendingForRecipient(authenticatedUsername);
+            sendRawFrame(Control.mailboxSyncStart(reqId, items.size()).toPayload());
+            for (OfflineMailboxStore.MailboxItem item : items) {
+                byte[] metaPayload = Control.mailboxItem(
+                        item.id(),
+                        item.roomId(),
+                        item.sender(),
+                        item.type(),
+                        item.enqueuedAtMs(),
+                        item.expiresAtMs()).toPayload();
+                sendRawFramePair(metaPayload, item.rawPayload());
+            }
+            sendRawFrame(Control.mailboxSyncDone(reqId, items.size()).toPayload());
+        } catch (IOException e) {
+            sendRawFrame(Control.error("mailbox-error", null).toPayload());
+        }
+    }
+
+    private void handleMailboxAck(Control control) {
+        String id = control.get("id");
+        if (id == null || id.isBlank() || server.getMailboxStore() == null) {
+            return;
+        }
+        try {
+            boolean removed = server.getMailboxStore().acknowledge(authenticatedUsername, id);
+            sendRawFrame(Control.mailboxAckOk(id, removed).toPayload());
+        } catch (IOException e) {
+            sendRawFrame(Control.error("mailbox-error", null).toPayload());
+        }
+    }
+
     /**
      * Sends a pre-framed payload to this client, synchronizing writes on {@link #writeLock}.
      */
@@ -366,6 +446,27 @@ public final class ClientHandler implements Runnable {
             }
             try {
                 FrameIO.writeFrame(out, payload);
+            } catch (IOException e) {
+                close();
+            }
+        }
+    }
+
+    /**
+     * Atomically sends two consecutive frames under {@link #writeLock} so live room relays cannot
+     * interleave between a {@code MAILBOX_ITEM} metadata frame and its {@code ENVELOPE} frame.
+     */
+    public void sendRawFramePair(byte[] firstPayload, byte[] secondPayload) {
+        if (closed) {
+            return;
+        }
+        synchronized (writeLock) {
+            if (closed || out == null) {
+                return;
+            }
+            try {
+                FrameIO.writeFrame(out, firstPayload);
+                FrameIO.writeFrame(out, secondPayload);
             } catch (IOException e) {
                 close();
             }

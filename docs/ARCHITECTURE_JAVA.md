@@ -84,3 +84,17 @@ This document summarizes the architectural constraints for the pure Java 17 E2EE
 | **Contacts & Direct Chats** | Encrypted contact book, directory lookup check, `dm:<a>:<b>` rooms | `com.e2ee.client`, `com.e2ee.client.store`, `com.e2ee.client.ui` | `ContactStore`, `SidebarPanel`, `AddContactDialog` | J5 |
 | **Offline Mailbox (Optional)** | Bounded server-side encrypted envelope queue for offline DMs | `com.e2ee.server`, `com.e2ee.client` | `OfflineMailboxStore`, `MailboxSyncClient` | J12 |
 | **Packaging & Optional TLS** | Runnable JARs, `.bat` launchers, `SSLServerSocket`, final security & demo docs | `com.e2ee.server`, `com.e2ee.client` | `TlsSocketFactory`, `ChatServer`, `ClientApp` | J13 |
+
+---
+
+## 4. Offline Mailbox (Phase J12): Metadata Visible to the Server
+
+The offline mailbox (`OfflineMailboxStore` + `MailboxSyncClient`) queues direct-chat (`dm:<a>:<b>`) envelopes of types `text`, `file-chunk`, and `key-share` when the recipient is not present in the DM room, bounded at **200 envelopes / 2 MiB per recipient**, **100 envelopes per sender-recipient pair**, and **7-day TTL**. Items are delivered only after an authenticated `READY` control and deleted only after the recipient saves locally and sends `MAILBOX_ACK` (deduplicating re-deliveries by ECDSA signature).
+
+To enforce routing, quotas, and TTL expiry while preserving the blind-relay rule, **the server can observe the following metadata** for queued items:
+- **Social graph & endpoints:** sender username (`from`), recipient username (derived from `dm:<a>:<b>`), and `roomId`.
+- **Envelope type:** whether each queued item is `text`, `file-chunk`, or `key-share` (`hello`, `dummy`, `whiteboard`, and `codepad` are never queued).
+- **Timing & queue depth:** server-side `enqueuedAtMs`, `expiresAtMs` (7 days), delivery/ACK timestamps, and how many envelopes are pending per sender-recipient pair.
+- **Size:** exact wire byte length of each queued frame (8,192 bytes when traffic padding is enabled, though chunk counts/frequency remain observable).
+
+**What the server still cannot see:** message plaintexts, filenames or file contents, Shamir share payloads, `iv`, `ct`, `wrappedKeys`, `sig`, `pad`, or envelope-level self-destruct `expiresAt`.

@@ -30,6 +30,7 @@ public final class ChatServer implements Closeable {
     private final AccountStore accountStore;
     private final SessionStore sessionStore;
     private final AuthRateLimiter rateLimiter;
+    private final OfflineMailboxStore mailboxStore;
     private final RoomRegistry registry = new RoomRegistry();
     private final ExecutorService executor = Executors.newCachedThreadPool(runnable -> {
         Thread t = new Thread(runnable, "e2ee-server-worker");
@@ -55,6 +56,7 @@ public final class ChatServer implements Closeable {
         this.accountStore = null;
         this.sessionStore = null;
         this.rateLimiter = null;
+        this.mailboxStore = null;
     }
 
     /**
@@ -75,6 +77,8 @@ public final class ChatServer implements Closeable {
         this.accountStore = new AccountStore(dataDir);
         this.sessionStore = new SessionStore(this.clock, SessionStore.DEFAULT_TTL_MS);
         this.rateLimiter = new AuthRateLimiter(this.clock);
+        this.mailboxStore = new OfflineMailboxStore(
+                dataDir, this.clock, OfflineMailboxStore.DEFAULT_EXPIRY_MS);
     }
 
     /**
@@ -119,6 +123,10 @@ public final class ChatServer implements Closeable {
 
     public AuthRateLimiter getRateLimiter() {
         return rateLimiter;
+    }
+
+    public OfflineMailboxStore getMailboxStore() {
+        return mailboxStore;
     }
 
     /**

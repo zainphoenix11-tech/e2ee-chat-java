@@ -63,6 +63,18 @@ public final class ReplayCache {
         return seen.contains(Base64.getEncoder().encodeToString(signature));
     }
 
+    public synchronized boolean remove(byte[] signature) {
+        if (signature == null || signature.length == 0) {
+            return false;
+        }
+        String key = Base64.getEncoder().encodeToString(signature);
+        if (!seen.remove(key)) {
+            return false;
+        }
+        order.remove(key);
+        return true;
+    }
+
     public synchronized int size() {
         return seen.size();
     }

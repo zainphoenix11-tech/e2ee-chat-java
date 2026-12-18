@@ -37,6 +37,14 @@ public final class Control {
     public static final String OP_REPLACE_KEYS_OK = "REPLACE_KEYS_OK";
     public static final String OP_AUTH_ERR = "AUTH_ERR";
 
+    public static final String OP_READY = "READY";
+    public static final String OP_MAILBOX_SYNC_START = "MAILBOX_SYNC_START";
+    public static final String OP_MAILBOX_ITEM = "MAILBOX_ITEM";
+    public static final String OP_MAILBOX_SYNC_DONE = "MAILBOX_SYNC_DONE";
+    public static final String OP_MAILBOX_ACK = "MAILBOX_ACK";
+    public static final String OP_MAILBOX_ACK_OK = "MAILBOX_ACK_OK";
+    public static final String OP_MAILBOX_QUEUED = "MAILBOX_QUEUED";
+
     private static final int MAX_OP_LENGTH = 64;
     private static final int MAX_KEY_LENGTH = 64;
     private static final int MAX_VALUE_LENGTH = 16384;
@@ -277,6 +285,68 @@ public final class Control {
         map.put("reason", reason);
         putIfPresent(map, "message", message);
         return new Control(OP_AUTH_ERR, map);
+    }
+
+    public static Control ready() {
+        return ready(null);
+    }
+
+    public static Control ready(String reqId) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        return new Control(OP_READY, map);
+    }
+
+    public static Control mailboxSyncStart(String reqId, int count) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("count", String.valueOf(count));
+        return new Control(OP_MAILBOX_SYNC_START, map);
+    }
+
+    public static Control mailboxItem(
+            String id,
+            String roomId,
+            String from,
+            String type,
+            long enqueuedAtMs,
+            long expiresAtMs) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        map.put("id", id);
+        map.put("roomId", roomId);
+        map.put("from", from);
+        map.put("type", type);
+        map.put("enqueuedAt", String.valueOf(enqueuedAtMs));
+        map.put("expiresAt", String.valueOf(expiresAtMs));
+        return new Control(OP_MAILBOX_ITEM, map);
+    }
+
+    public static Control mailboxSyncDone(String reqId, int deliveredCount) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        putIfPresent(map, "reqId", reqId);
+        map.put("deliveredCount", String.valueOf(deliveredCount));
+        return new Control(OP_MAILBOX_SYNC_DONE, map);
+    }
+
+    public static Control mailboxAck(String id) {
+        return new Control(OP_MAILBOX_ACK, Map.of("id", id));
+    }
+
+    public static Control mailboxAckOk(String id, boolean removed) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        map.put("id", id);
+        map.put("removed", String.valueOf(removed));
+        return new Control(OP_MAILBOX_ACK_OK, map);
+    }
+
+    public static Control mailboxQueued(
+            String roomId, String recipient, String type, long expiresAtMs) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        map.put("roomId", roomId);
+        map.put("recipient", recipient);
+        map.put("type", type);
+        map.put("expiresAt", String.valueOf(expiresAtMs));
+        return new Control(OP_MAILBOX_QUEUED, map);
     }
 
     private static void putIfPresent(Map<String, String> map, String key, String value) {

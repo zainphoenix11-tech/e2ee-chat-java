@@ -9,6 +9,7 @@ import com.e2ee.client.E2eeSession;
 import com.e2ee.client.EphemeralMessageManager;
 import com.e2ee.client.FileTransferManager;
 import com.e2ee.client.LanDiscovery;
+import com.e2ee.client.MailboxSyncClient;
 import com.e2ee.client.P2PPeerTransport;
 import com.e2ee.client.WhiteboardCodec;
 import com.e2ee.client.store.AccountStorage;
@@ -42,6 +43,7 @@ import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.BorderLayout;
+import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
@@ -63,6 +65,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -96,12 +100,16 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final ExecutorService persistExecutor;
     private final ExecutorService fileSendExecutor;
     private final P2PPeerTransport p2pTransport;
+    private final MailboxSyncClient mailboxSyncClient;
+    private final Set<CompletableFuture<Boolean>> pendingMailboxSaves = ConcurrentHashMap.newKeySet();
+    private volatile boolean shuttingDown;
     private LanDiscovery lanDiscovery;
     private final Set<String> currentRoomMembers = new LinkedHashSet<>();
     private volatile String currentRoom;
 
     private final JLabel e2eeBanner = new JLabel();
     private final JLabel directP2pBadge = new JLabel("Direct P2P");
+    private final JLabel mailboxBadge = new JLabel();
     private final JLabel statusLabel = new JLabel("Connecting...");
     private final JLabel roomLabel = new JLabel();
     private final JLabel offlineBanner = new JLabel();
@@ -159,6 +167,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
         this.p2pOnlyMode = false;
         this.p2pTransport = null;
+        this.mailboxSyncClient = null;
         this.persistExecutor = null;
         this.fileSendExecutor = null;
         this.currentRoom = decoy.initialRoomId() == null ? "" : decoy.initialRoomId();
@@ -234,6 +243,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         this.keyChangeBanner = createKeyChangeBanner();
         this.sidebarPanel = createSidebarPanel(accountStorage != null, false, true);
         this.p2pTransport = new P2PPeerTransport(session, 0);
+        this.mailboxSyncClient = null;
 
         statusLabel.setText("P2P LAN Mode (No Server)");
         statusLabel.setForeground(DarkTheme.SUCCESS_FG);
@@ -305,10 +315,16 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         this.keyChangeBanner = createKeyChangeBanner();
         this.sidebarPanel = createSidebarPanel(accountStorage != null, true, true);
         this.p2pTransport = new P2PPeerTransport(session, 0);
+        this.mailboxSyncClient = new MailboxSyncClient(
+                client,
+                session,
+                this::persistMailboxItemBeforeAck,
+                new MailboxClientListener(),
+                true);
 
         startP2pServices(false);
         initWindowLayoutAndTimers();
-        client.addListener(this);
+        client.addListener(mailboxSyncClient);
         joinInitialRooms();
         client.connect();
     }
@@ -509,12 +525,21 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 BorderFactory.createLineBorder(DarkTheme.SUCCESS_FG, 1),
                 BorderFactory.createEmptyBorder(2, 8, 2, 8)));
         directP2pBadge.setVisible(false);
+        mailboxBadge.setOpaque(true);
+        mailboxBadge.setBackground(DarkTheme.BG_PRIMARY);
+        mailboxBadge.setForeground(DarkTheme.ACCENT);
+        mailboxBadge.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(11f));
+        mailboxBadge.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
+                BorderFactory.createEmptyBorder(2, 8, 2, 8)));
+        mailboxBadge.setVisible(false);
         statusLabel.setForeground(DarkTheme.TEXT_MUTED);
 
         JPanel leftHeader = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
         leftHeader.setBackground(DarkTheme.BG_SURFACE);
         leftHeader.add(roomLabel);
         leftHeader.add(directP2pBadge);
+        leftHeader.add(mailboxBadge);
         leftHeader.add(statusLabel);
 
         JPanel rightHeader = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
@@ -804,6 +829,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 client.joinRoom(dmRoom);
                 if (client.isConnected()) {
                     sendHelloForRoom(dmRoom);
+                    if (mailboxSyncClient != null) {
+                        mailboxSyncClient.sendReady();
+                    }
                 }
             } catch (IOException ex) {
                 appendSystem("Failed to join direct chat '" + dmRoom + "': " + ex.getMessage());
@@ -934,17 +962,13 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             return;
         }
         String p2pPeer = Envelope.getP2pPeerFromRoomId(currentRoom, session.getUserId());
+        String dmPeer = p2pPeer != null ? null : ContactStore.getDmPeerFromRoomId(currentRoom, session.getUserId());
         if (p2pPeer != null) {
             if (!isRoomTransportConnected(currentRoom)) {
                 appendSystem("Cannot send: Direct P2P peer '" + p2pPeer + "' is disconnected.");
                 return;
             }
         } else {
-            String dmPeer = ContactStore.getDmPeerFromRoomId(currentRoom, session.getUserId());
-            if (dmPeer != null && !isDmPeerOnline(currentRoom, dmPeer)) {
-                appendSystem("Cannot send: " + dmPeer + " is offline.");
-                return;
-            }
             if (client == null || !client.isConnected()) {
                 appendSystem("Cannot send: offline.");
                 return;
@@ -955,8 +979,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             return;
         }
         String trimmed = text.stripTrailing();
-        Map<String, PublicKey> recipients = session.resolveRecipientKeys(currentRoomMembers);
-        List<String> blockedInRoom = session.getBlockedPeersIn(currentRoomMembers);
+        Collection<String> targetMembers = dmPeer != null ? List.of(dmPeer) : currentRoomMembers;
+        Map<String, PublicKey> recipients = session.resolveRecipientKeys(targetMembers);
+        List<String> blockedInRoom = session.getBlockedPeersIn(targetMembers);
         if (recipients.isEmpty()) {
             if (!blockedInRoom.isEmpty()) {
                 appendSystem("Cannot send encrypted message: peer(s) " + String.join(", ", blockedInRoom)
@@ -976,7 +1001,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             if (expiresAt > 0L) {
                 byte[] utf8 = trimmed.getBytes(StandardCharsets.UTF_8);
                 List<Envelope> envs = session.encryptTextFrames(
-                        currentRoom, utf8, currentRoomMembers, expiresAt);
+                        currentRoom, utf8, targetMembers, expiresAt);
                 sendEnvelopesForRoom(currentRoom, envs);
                 Envelope firstEnv = envs.get(0);
                 messageArea.setText("");
@@ -994,7 +1019,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 }
             } else {
                 List<Envelope> envs = session.encryptTextFrames(
-                        currentRoom, trimmed, currentRoomMembers, 0L);
+                        currentRoom, trimmed, targetMembers, 0L);
                 sendEnvelopesForRoom(currentRoom, envs);
                 Envelope firstEnv = envs.get(0);
                 messageArea.setText("");
@@ -1156,32 +1181,71 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         if (dmPeer != null) {
             boolean online = isDmPeerOnline(currentRoom, dmPeer);
             if (!online) {
-                offlineBanner.setText(dmPeer
-                        + " is offline. Messages can only be delivered when both of you are online.");
-                offlineBanner.setVisible(true);
-                messageArea.setEnabled(false);
-                timerCombo.setEnabled(false);
-                sendButton.setEnabled(false);
-                sendFileButton.setEnabled(false);
-                whiteboardPanel.setRoomAndInteractive(currentRoom, false);
-                codePadPanel.setRoomAndInteractive(currentRoom, false);
+                boolean connected = client != null && client.isConnected() && !decoyMode;
+                boolean hasPinnedKey = session.getKeybook().contains(dmPeer);
+                boolean blocked = session.isPeerBlocked(dmPeer);
+                if (!connected) {
+                    applyOfflineBannerStyle(false);
+                    offlineBanner.setText(decoyMode
+                            ? dmPeer + " is offline."
+                            : dmPeer + " is offline (you are disconnected from the server).");
+                    setComposerEnabled(false, false, false);
+                    revalidate();
+                    return;
+                }
+                if (blocked) {
+                    applyOfflineBannerStyle(true);
+                    offlineBanner.setText(dmPeer
+                            + " is offline and BLOCKED due to a key change. Resolve the security warning above.");
+                    setComposerEnabled(false, false, false);
+                    revalidate();
+                    return;
+                }
+                if (!hasPinnedKey) {
+                    applyOfflineBannerStyle(false);
+                    offlineBanner.setText(dmPeer
+                            + " is offline. Waiting for first online E2EE hello handshake before sending.");
+                    setComposerEnabled(false, false, false);
+                    revalidate();
+                    return;
+                }
+                applyOfflineBannerStyle(false);
+                offlineBanner.setText("Offline Mailbox: " + dmPeer
+                        + " is offline. Encrypted text, files, and vault shares will be queued (7-day expiry).");
+                setComposerEnabled(true, true, false);
                 revalidate();
                 return;
             }
         }
         offlineBanner.setVisible(false);
         boolean canSend = client != null && client.isConnected() && !decoyMode;
-        messageArea.setEnabled(canSend);
-        timerCombo.setEnabled(canSend);
-        sendButton.setEnabled(canSend);
         boolean canSendFile = canSend
                 && dmPeer != null
                 && !session.isPeerBlocked(dmPeer)
                 && session.getKeybook().contains(dmPeer);
-        sendFileButton.setEnabled(canSendFile);
-        whiteboardPanel.setRoomAndInteractive(currentRoom, canSend);
-        codePadPanel.setRoomAndInteractive(currentRoom, canSend);
+        setComposerEnabled(canSend, canSendFile, canSend);
         revalidate();
+    }
+
+    private void applyOfflineBannerStyle(boolean danger) {
+        Color bg = danger ? DarkTheme.DANGER_BG : DarkTheme.WARNING_BG;
+        Color fg = danger ? DarkTheme.DANGER_FG : DarkTheme.WARNING_FG;
+        Color border = danger ? DarkTheme.DANGER : DarkTheme.WARNING_FG;
+        offlineBanner.setBackground(bg);
+        offlineBanner.setForeground(fg);
+        offlineBanner.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(border, 1),
+                BorderFactory.createEmptyBorder(7, 10, 7, 10)));
+        offlineBanner.setVisible(true);
+    }
+
+    private void setComposerEnabled(boolean canSendText, boolean canSendFile, boolean canCollab) {
+        messageArea.setEnabled(canSendText);
+        timerCombo.setEnabled(canSendText);
+        sendButton.setEnabled(canSendText);
+        sendFileButton.setEnabled(canSendFile);
+        whiteboardPanel.setRoomAndInteractive(currentRoom, canCollab);
+        codePadPanel.setRoomAndInteractive(currentRoom, canCollab);
     }
 
     private void refreshSidebar() {
@@ -1381,6 +1445,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                     appendSystem("Failed to resend P2P hello to '" + peerId + "': " + ex.getMessage());
                 }
             }
+            triggerMailboxReadyIfConnected();
         }
     }
 
@@ -1389,6 +1454,17 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             appendSystem("Kept old trusted public keys for '" + peerId + "'; peer unblocked.");
             persistTrustState();
             refreshAllUi();
+            triggerMailboxReadyIfConnected();
+        }
+    }
+
+    private void triggerMailboxReadyIfConnected() {
+        if (mailboxSyncClient != null && client != null && client.isConnected()) {
+            try {
+                mailboxSyncClient.sendReady();
+            } catch (IOException ignored) {
+                // Best-effort re-sync.
+            }
         }
     }
 
@@ -1472,6 +1548,15 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                     statusLabel.setForeground(DarkTheme.DANGER);
                     appendSystem("SESSION REPLACED: Another connection logged into this account.");
                     refreshOfflineBannerAndComposer();
+                } else if ("mailbox-full".equals(reason)) {
+                    showMailboxBadge(
+                            "Mailbox Full",
+                            DarkTheme.DANGER_BG,
+                            DarkTheme.DANGER_FG,
+                            DarkTheme.DANGER);
+                    appendSystem("Offline mailbox full for "
+                            + (roomId != null ? roomId : "recipient")
+                            + " (limit: 200 envelopes / 2 MiB per recipient, 100 per sender).");
                 } else {
                     appendSystem("Server error (" + reason + (roomId != null ? " in " + roomId : "") + ")");
                 }
@@ -1527,115 +1612,19 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                     + "' in '" + changed.roomId()
                     + "' announced keys that do not match trusted/directory keys! Peer is now BLOCKED.");
         } else if (result instanceof E2eeSession.TextMessage msg) {
-            if (msg.expiresAt() > 0L) {
-                long nowMs = System.currentTimeMillis();
-                byte[] utf8 = msg.text().getBytes(StandardCharsets.UTF_8);
-                EphemeralMessageManager.EphemeralEntry entry = ephemeralManager.addMessage(
-                        msg.roomId(),
-                        msg.from(),
-                        false,
-                        utf8,
-                        msg.ts(),
-                        msg.expiresAt(),
-                        nowMs);
-                if (entry != null) {
-                    if (currentRoom.equals(msg.roomId())) {
-                        transcriptPane.appendEphemeralChatMessage(entry, nowMs);
-                    } else {
-                        unreadByRoom.merge(msg.roomId(), 1, Integer::sum);
-                        refreshSidebar();
-                    }
-                }
-            } else {
-                recordAndPersistMessage(msg.roomId(), new AccountStorage.StoredMessage(
-                        msg.from(), msg.text(), msg.ts(), false, 0L));
-                if (currentRoom.equals(msg.roomId())) {
-                    appendChat(msg.ts(), msg.from(), false, msg.text());
-                } else {
-                    unreadByRoom.merge(msg.roomId(), 1, Integer::sum);
-                    refreshSidebar();
-                }
+            AccountStorage.StoredMessage stored = applyTextMessageOnEdt(msg);
+            if (stored != null) {
+                recordAndPersistMessage(msg.roomId(), stored);
             }
             persistReplayCache();
         } else if (result instanceof E2eeSession.KeyShareMessage shareMsg) {
-            GroupVault.KeySharePayload p = shareMsg.payload();
-            boolean duplicate = receivedShares.stream().anyMatch(existing ->
-                    existing.vaultId().equals(p.vaultId())
-                            && existing.shareIndex() == p.shareIndex()
-                            && existing.from().equals(shareMsg.from()));
-            if (!duplicate) {
-                String id = p.vaultId() + ":" + p.shareIndex() + ":" + shareMsg.from()
-                        + ":" + shareMsg.ts();
-                receivedShares.add(new AccountStorage.ReceivedShare(
-                        id,
-                        p.vaultId(),
-                        p.shareIndex(),
-                        p.threshold(),
-                        p.total(),
-                        shareMsg.from(),
-                        p.share(),
-                        shareMsg.ts()));
+            boolean addedShare = applyKeyShareOnEdt(shareMsg);
+            if (addedShare) {
                 persistReceivedShares();
             }
             persistReplayCache();
-            if (currentRoom.equals(shareMsg.roomId())) {
-                appendSystem("Received Group Vault share " + p.shareIndex() + "/" + p.total()
-                        + " (threshold " + p.threshold() + ") for vault " + p.vaultId()
-                        + " from '" + shareMsg.from() + "'. Open Group Vault to view or unlock.");
-            } else {
-                unreadByRoom.merge(shareMsg.roomId(), 1, Integer::sum);
-                refreshSidebar();
-            }
-            if (groupVaultDialog != null && groupVaultDialog.isDisplayable()) {
-                groupVaultDialog.refreshReceivedShares();
-            }
         } else if (result instanceof E2eeSession.FileChunkMessage fc) {
-            FileTransferManager.IngestResult ingest =
-                    fileTransferManager.ingestChunk(fc.roomId(), fc.from(), fc.chunk());
-            switch (ingest.status()) {
-                case PROGRESS -> fileTransferPanel.updateIncomingProgress(
-                        ingest.key(),
-                        fc.roomId(),
-                        fc.from(),
-                        ingest.fileName(),
-                        ingest.receivedChunks(),
-                        ingest.totalChunks(),
-                        ingest.receivedBytes());
-                case COMPLETE -> {
-                    fileTransferPanel.completeIncoming(
-                            ingest.key(),
-                            fc.roomId(),
-                            fc.from(),
-                            ingest.fileName(),
-                            ingest.totalChunks(),
-                            ingest.fileBytes());
-                    if (currentRoom.equals(fc.roomId())) {
-                        appendSystem("Received encrypted file '" + ingest.fileName()
-                                + "' (" + FileTransferProtocol.formatSize(ingest.receivedBytes())
-                                + ") from '" + fc.from() + "' (SHA-256 verified). Click Save... below.");
-                    } else {
-                        unreadByRoom.merge(fc.roomId(), 1, Integer::sum);
-                        refreshSidebar();
-                    }
-                }
-                case HASH_MISMATCH -> {
-                    fileTransferPanel.failTransfer(
-                            ingest.key(), fc.roomId(), fc.from(), ingest.fileName(), ingest.message());
-                    appendSystem("SECURITY WARNING: " + ingest.message()
-                            + " (" + ingest.fileName() + " from '" + fc.from() + "')");
-                }
-                case DISCARDED -> {
-                    fileTransferPanel.failTransfer(
-                            ingest.key(), fc.roomId(), fc.from(), ingest.fileName(), ingest.message());
-                    if (currentRoom.equals(fc.roomId())) {
-                        appendSystem("Discarded file transfer from '" + fc.from()
-                                + "': " + ingest.message());
-                    }
-                }
-                case DUPLICATE -> {
-                    // Duplicate chunk ignored; existing progress stays unchanged.
-                }
-            }
+            applyFileChunkOnEdt(fc);
             persistReplayCache();
         } else if (result instanceof E2eeSession.WhiteboardMessage wb) {
             whiteboardPanel.receivePayload(wb.roomId(), wb.from(), wb.payload());
@@ -1652,6 +1641,290 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 appendSystem("Dropped " + envelope.getType() + " from '" + dropped.from()
                         + "' (" + dropped.reason() + ")");
             }
+        }
+    }
+
+    private AccountStorage.StoredMessage applyTextMessageOnEdt(E2eeSession.TextMessage msg) {
+        if (msg.expiresAt() > 0L) {
+            long nowMs = System.currentTimeMillis();
+            byte[] utf8 = msg.text().getBytes(StandardCharsets.UTF_8);
+            EphemeralMessageManager.EphemeralEntry entry = ephemeralManager.addMessage(
+                    msg.roomId(),
+                    msg.from(),
+                    false,
+                    utf8,
+                    msg.ts(),
+                    msg.expiresAt(),
+                    nowMs);
+            if (entry != null) {
+                if (currentRoom.equals(msg.roomId())) {
+                    transcriptPane.appendEphemeralChatMessage(entry, nowMs);
+                } else {
+                    unreadByRoom.merge(msg.roomId(), 1, Integer::sum);
+                    refreshSidebar();
+                }
+            }
+            return null;
+        }
+        AccountStorage.StoredMessage stored = new AccountStorage.StoredMessage(
+                msg.from(), msg.text(), msg.ts(), false, 0L);
+        if (currentRoom.equals(msg.roomId())) {
+            appendChat(msg.ts(), msg.from(), false, msg.text());
+        } else {
+            unreadByRoom.merge(msg.roomId(), 1, Integer::sum);
+            refreshSidebar();
+        }
+        return stored;
+    }
+
+    private boolean applyKeyShareOnEdt(E2eeSession.KeyShareMessage shareMsg) {
+        GroupVault.KeySharePayload p = shareMsg.payload();
+        boolean duplicate = receivedShares.stream().anyMatch(existing ->
+                existing.vaultId().equals(p.vaultId())
+                        && existing.shareIndex() == p.shareIndex()
+                        && existing.from().equals(shareMsg.from()));
+        if (!duplicate) {
+            String id = p.vaultId() + ":" + p.shareIndex() + ":" + shareMsg.from()
+                    + ":" + shareMsg.ts();
+            receivedShares.add(new AccountStorage.ReceivedShare(
+                    id,
+                    p.vaultId(),
+                    p.shareIndex(),
+                    p.threshold(),
+                    p.total(),
+                    shareMsg.from(),
+                    p.share(),
+                    shareMsg.ts()));
+        }
+        if (currentRoom.equals(shareMsg.roomId())) {
+            appendSystem("Received Group Vault share " + p.shareIndex() + "/" + p.total()
+                    + " (threshold " + p.threshold() + ") for vault " + p.vaultId()
+                    + " from '" + shareMsg.from() + "'. Open Group Vault to view or unlock.");
+        } else {
+            unreadByRoom.merge(shareMsg.roomId(), 1, Integer::sum);
+            refreshSidebar();
+        }
+        if (groupVaultDialog != null && groupVaultDialog.isDisplayable()) {
+            groupVaultDialog.refreshReceivedShares();
+        }
+        return !duplicate;
+    }
+
+    private void applyFileChunkOnEdt(E2eeSession.FileChunkMessage fc) {
+        FileTransferManager.IngestResult ingest =
+                fileTransferManager.ingestChunk(fc.roomId(), fc.from(), fc.chunk());
+        switch (ingest.status()) {
+            case PROGRESS -> fileTransferPanel.updateIncomingProgress(
+                    ingest.key(),
+                    fc.roomId(),
+                    fc.from(),
+                    ingest.fileName(),
+                    ingest.receivedChunks(),
+                    ingest.totalChunks(),
+                    ingest.receivedBytes());
+            case COMPLETE -> {
+                fileTransferPanel.completeIncoming(
+                        ingest.key(),
+                        fc.roomId(),
+                        fc.from(),
+                        ingest.fileName(),
+                        ingest.totalChunks(),
+                        ingest.fileBytes());
+                if (currentRoom.equals(fc.roomId())) {
+                    appendSystem("Received encrypted file '" + ingest.fileName()
+                            + "' (" + FileTransferProtocol.formatSize(ingest.receivedBytes())
+                            + ") from '" + fc.from() + "' (SHA-256 verified). Click Save... below.");
+                } else {
+                    unreadByRoom.merge(fc.roomId(), 1, Integer::sum);
+                    refreshSidebar();
+                }
+            }
+            case HASH_MISMATCH -> {
+                fileTransferPanel.failTransfer(
+                        ingest.key(), fc.roomId(), fc.from(), ingest.fileName(), ingest.message());
+                appendSystem("SECURITY WARNING: " + ingest.message()
+                        + " (" + ingest.fileName() + " from '" + fc.from() + "')");
+            }
+            case DISCARDED -> {
+                fileTransferPanel.failTransfer(
+                        ingest.key(), fc.roomId(), fc.from(), ingest.fileName(), ingest.message());
+                if (currentRoom.equals(fc.roomId())) {
+                    appendSystem("Discarded file transfer from '" + fc.from()
+                            + "': " + ingest.message());
+                }
+            }
+            case DUPLICATE -> {
+                // Duplicate chunk ignored; existing progress stays unchanged.
+            }
+        }
+    }
+
+    /**
+     * Persists a decrypted offline mailbox item to the local encrypted vault on {@link #persistExecutor}
+     * BEFORE returning {@code true}, guaranteeing that {@code MAILBOX_ACK} is only sent after disk save.
+     */
+    private boolean persistMailboxItemBeforeAck(
+            MailboxSyncClient.PendingItemMeta meta,
+            Envelope envelope,
+            E2eeSession.IncomingResult result) throws Exception {
+        if (decoyMode || shuttingDown) {
+            return false;
+        }
+        CompletableFuture<Boolean> savedFuture = new CompletableFuture<>();
+        pendingMailboxSaves.add(savedFuture);
+        try {
+            SwingUtilities.invokeLater(() -> {
+                if (shuttingDown) {
+                    savedFuture.complete(false);
+                    return;
+                }
+                try {
+                    String historyRoomToSave = null;
+                    List<AccountStorage.StoredMessage> historySnapshot = null;
+                    List<AccountStorage.ReceivedShare> sharesSnapshot = null;
+
+                    if (result instanceof E2eeSession.TextMessage msg) {
+                        AccountStorage.StoredMessage stored = applyTextMessageOnEdt(msg);
+                        if (stored != null) {
+                            List<AccountStorage.StoredMessage> list =
+                                    roomHistories.computeIfAbsent(msg.roomId(), k -> new ArrayList<>());
+                            list.add(stored);
+                            if (list.size() > AccountStorage.MAX_HISTORY_PER_ROOM) {
+                                list.remove(0);
+                            }
+                            historyRoomToSave = msg.roomId();
+                            historySnapshot = List.copyOf(list);
+                        }
+                    } else if (result instanceof E2eeSession.KeyShareMessage shareMsg) {
+                        if (applyKeyShareOnEdt(shareMsg)) {
+                            sharesSnapshot = List.copyOf(receivedShares);
+                        }
+                    } else if (result instanceof E2eeSession.FileChunkMessage fc) {
+                        applyFileChunkOnEdt(fc);
+                    }
+
+                    if (accountStorage == null || vaultKey == null) {
+                        savedFuture.complete(true);
+                        return;
+                    }
+                    if (persistExecutor == null || persistExecutor.isShutdown()) {
+                        savedFuture.complete(false);
+                        return;
+                    }
+                    final String roomToSave = historyRoomToSave;
+                    final List<AccountStorage.StoredMessage> histSnap = historySnapshot;
+                    final List<AccountStorage.ReceivedShare> shareSnap = sharesSnapshot;
+                    final List<byte[]> replaySnap = session.getReplayCache().exportSignatures();
+                    persistExecutor.execute(() -> {
+                        try {
+                            if (roomToSave != null && histSnap != null) {
+                                accountStorage.saveRoomHistory(vaultKey, roomToSave, histSnap);
+                            }
+                            if (shareSnap != null) {
+                                accountStorage.saveReceivedShares(vaultKey, shareSnap);
+                            }
+                            accountStorage.saveReplayCache(vaultKey, replaySnap);
+                            savedFuture.complete(true);
+                        } catch (Exception ex) {
+                            savedFuture.completeExceptionally(ex);
+                        }
+                    });
+                } catch (Exception ex) {
+                    savedFuture.completeExceptionally(ex);
+                }
+            });
+            return Boolean.TRUE.equals(savedFuture.get());
+        } finally {
+            pendingMailboxSaves.remove(savedFuture);
+        }
+    }
+
+    private void showMailboxBadge(String text, Color bg, Color fg, Color border) {
+        mailboxBadge.setText(text);
+        mailboxBadge.setBackground(bg);
+        mailboxBadge.setForeground(fg);
+        mailboxBadge.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(border, 1),
+                BorderFactory.createEmptyBorder(2, 8, 2, 8)));
+        mailboxBadge.setVisible(true);
+        revalidate();
+    }
+
+    private final class MailboxClientListener implements MailboxSyncClient.Listener {
+        @Override
+        public void onConnected() {
+            ChatFrame.this.onConnected();
+        }
+
+        @Override
+        public void onDisconnected(String reason) {
+            ChatFrame.this.onDisconnected(reason);
+        }
+
+        @Override
+        public void onReconnecting(int attempt, long delayMs) {
+            ChatFrame.this.onReconnecting(attempt, delayMs);
+        }
+
+        @Override
+        public void onControl(Control control) {
+            ChatFrame.this.onControl(control);
+        }
+
+        @Override
+        public void onLiveEnvelope(Envelope envelope, byte[] rawPayload) {
+            ChatFrame.this.onEnvelope(envelope, rawPayload);
+        }
+
+        @Override
+        public void onEnvelopeSent(Envelope envelope, byte[] rawPayload) {
+            ChatFrame.this.onEnvelopeSent(envelope, rawPayload);
+        }
+
+        @Override
+        public void onError(String message) {
+            ChatFrame.this.onError(message);
+        }
+
+        @Override
+        public void onMailboxRawEnvelope(
+                MailboxSyncClient.PendingItemMeta meta, Envelope envelope, byte[] rawPayload) {
+            SwingUtilities.invokeLater(() -> {
+                inspectorDialog.recordFrame("MBX", envelope, rawPayload.length);
+                trafficMonitorPanel.recordFrame("MBX<", envelope, rawPayload.length);
+            });
+        }
+
+        @Override
+        public void onMailboxQueued(
+                String roomId, String recipient, String type, long expiresAtMs) {
+            SwingUtilities.invokeLater(() -> showMailboxBadge(
+                    "Mailbox: Queued for " + recipient,
+                    DarkTheme.WARNING_BG,
+                    DarkTheme.WARNING_FG,
+                    DarkTheme.WARNING_FG));
+        }
+
+        @Override
+        public void onMailboxSyncCompleted(int deliveredCount) {
+            if (deliveredCount > 0) {
+                SwingUtilities.invokeLater(() -> {
+                    showMailboxBadge(
+                            "Mailbox: Synced " + deliveredCount,
+                            DarkTheme.SUCCESS_BG,
+                            DarkTheme.SUCCESS_FG,
+                            DarkTheme.SUCCESS_FG);
+                    appendSystem("Offline mailbox sync complete: processed "
+                            + deliveredCount + " queued envelope(s).");
+                });
+            }
+        }
+
+        @Override
+        public void onMailboxItemDeferred(
+                MailboxSyncClient.PendingItemMeta meta, String reason) {
+            SwingUtilities.invokeLater(() -> appendSystem(
+                    "Offline mailbox item from '" + meta.from() + "' deferred (" + reason + ")."));
         }
     }
 
@@ -1835,8 +2108,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             for (ContactStore.Contact contact : contactStore.listContacts()) {
                 String peer = contact.username();
                 String dmRoom = ContactStore.getDmRoomId(session.getUserId(), peer);
-                if (isDmPeerOnline(dmRoom, peer)
-                        && session.getKeybook().contains(peer)
+                if (session.getKeybook().contains(peer)
                         && !session.isPeerBlocked(peer)) {
                     byUser.putIfAbsent(peer, new GroupVaultDialog.EligibleRecipient(peer, dmRoom));
                 }
@@ -1927,10 +2199,6 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             }
         } else {
             if (client == null || !client.isConnected()) {
-                return;
-            }
-            if (!isDmPeerOnline(targetRoom, dmPeer)) {
-                appendSystem("Cannot send file: " + dmPeer + " is offline.");
                 return;
             }
         }
@@ -2172,6 +2440,14 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void shutdownClientAndVault(boolean logout) {
+        shuttingDown = true;
+        for (CompletableFuture<Boolean> pendingSave : pendingMailboxSaves) {
+            pendingSave.complete(false);
+        }
+        pendingMailboxSaves.clear();
+        if (mailboxSyncClient != null) {
+            mailboxSyncClient.close();
+        }
         if (dummyTrafficScheduler != null) {
             dummyTrafficScheduler.close();
         }
