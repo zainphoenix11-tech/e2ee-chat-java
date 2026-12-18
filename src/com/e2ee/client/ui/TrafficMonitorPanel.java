@@ -62,7 +62,8 @@ public final class TrafficMonitorPanel extends JPanel {
         }
     };
     private final JTable table = new JTable(tableModel);
-    private final JLabel modeBadge = new JLabel();
+    private final ModernUi.PillBadge modeBadge =
+            new ModernUi.PillBadge("", ModernUi.PillBadge.Tone.SUCCESS, true);
     private final JLabel dummyStatusLabel = new JLabel();
     private final JLabel countsLabel = new JLabel();
     private final JLabel sizesLabel = new JLabel();
@@ -71,6 +72,7 @@ public final class TrafficMonitorPanel extends JPanel {
     private final JButton settingsButton = new JButton("Traffic Settings...");
     private final JButton clearButton = new JButton("Clear");
     private final JButton closeButton = new JButton("Close");
+    private JScrollPane tableScroll;
 
     private int totalFrames;
     private int realFrames;
@@ -82,23 +84,42 @@ public final class TrafficMonitorPanel extends JPanel {
     private long lastDeltaMs = -1L;
     private long totalDeltaMs;
     private int deltaCount;
+    private boolean lastDummyEnabled = true;
+    private Runnable themeUnsub;
 
     public TrafficMonitorPanel() {
         this(null, null);
     }
 
     public TrafficMonitorPanel(Runnable onOpenSettings, Runnable onClose) {
-        setLayout(new BorderLayout(8, 8));
-        setBackground(DarkTheme.BG_PANEL);
-        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        setLayout(new BorderLayout(8, 10));
+        setBorder(BorderFactory.createEmptyBorder(12, 14, 12, 14));
         buildUi(onOpenSettings, onClose);
+        applyTheme(ThemeManager.current());
         updatePaddingStatus(true, true, 3_000L);
         refreshSummary();
     }
 
+    @Override
+    public void addNotify() {
+        super.addNotify();
+        if (themeUnsub == null) {
+            themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
+        }
+    }
+
+    @Override
+    public void removeNotify() {
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
+        super.removeNotify();
+    }
+
     public JDialog createDialog(JFrame owner) {
         JDialog dialog = new JDialog(owner, "Traffic Padding Monitor (Dev Panel)", false);
-        dialog.setMinimumSize(new Dimension(820, 460));
+        dialog.setMinimumSize(new Dimension(840, 480));
         dialog.setContentPane(this);
         dialog.pack();
         dialog.setLocationRelativeTo(owner);
@@ -107,27 +128,19 @@ public final class TrafficMonitorPanel extends JPanel {
 
     private void buildUi(Runnable onOpenSettings, Runnable onClose) {
         JPanel topPanel = new JPanel(new BorderLayout(0, 6));
-        topPanel.setBackground(DarkTheme.BG_PANEL);
+        topPanel.setOpaque(false);
 
-        JPanel statusBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 6));
-        statusBar.setBackground(DarkTheme.BG_SURFACE);
-        statusBar.setBorder(BorderFactory.createLineBorder(DarkTheme.BORDER, 1));
-        modeBadge.setOpaque(true);
-        modeBadge.setFont(DarkTheme.UI_FONT_BOLD);
-        dummyStatusLabel.setForeground(DarkTheme.TEXT_PRIMARY);
+        ModernUi.ModernCardPanel statusBar = new ModernUi.ModernCardPanel(12, true);
+        statusBar.setLayout(new FlowLayout(FlowLayout.LEFT, 10, 7));
         dummyStatusLabel.setFont(DarkTheme.UI_FONT);
         statusBar.add(modeBadge);
         statusBar.add(dummyStatusLabel);
         topPanel.add(statusBar, BorderLayout.NORTH);
 
-        JPanel statsBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 16, 6));
-        statsBar.setBackground(DarkTheme.BG_SURFACE);
-        statsBar.setBorder(BorderFactory.createLineBorder(DarkTheme.BORDER, 1));
-        countsLabel.setForeground(DarkTheme.TEXT_PRIMARY);
+        ModernUi.ModernCardPanel statsBar = new ModernUi.ModernCardPanel(12, true);
+        statsBar.setLayout(new FlowLayout(FlowLayout.LEFT, 16, 7));
         countsLabel.setFont(DarkTheme.MONO_FONT);
-        sizesLabel.setForeground(DarkTheme.ACCENT);
         sizesLabel.setFont(DarkTheme.MONO_FONT);
-        timingLabel.setForeground(DarkTheme.TEXT_MUTED);
         timingLabel.setFont(DarkTheme.MONO_FONT);
         statsBar.add(countsLabel);
         statsBar.add(sizesLabel);
@@ -136,19 +149,12 @@ public final class TrafficMonitorPanel extends JPanel {
 
         add(topPanel, BorderLayout.NORTH);
 
-        table.setBackground(DarkTheme.BG_PRIMARY);
-        table.setForeground(DarkTheme.TEXT_PRIMARY);
-        table.setGridColor(DarkTheme.BORDER);
-        table.setSelectionBackground(DarkTheme.ACCENT);
-        table.setSelectionForeground(DarkTheme.TEXT_PRIMARY);
         table.setFont(DarkTheme.MONO_FONT);
-        table.setRowHeight(22);
+        table.setRowHeight(24);
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         table.setFillsViewportHeight(true);
 
         JTableHeader header = table.getTableHeader();
-        header.setBackground(DarkTheme.BG_SURFACE);
-        header.setForeground(DarkTheme.TEXT_PRIMARY);
         header.setFont(DarkTheme.UI_FONT_BOLD);
         header.setReorderingAllowed(false);
 
@@ -159,53 +165,72 @@ public final class TrafficMonitorPanel extends JPanel {
             table.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
         }
 
-        JScrollPane scroll = new JScrollPane(table);
-        scroll.setBorder(BorderFactory.createLineBorder(DarkTheme.BORDER, 1));
-        add(scroll, BorderLayout.CENTER);
+        tableScroll = new JScrollPane(table);
+        ModernUi.styleScrollPane(tableScroll, true);
+        add(tableScroll, BorderLayout.CENTER);
 
         JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        footer.setBackground(DarkTheme.BG_PANEL);
+        footer.setOpaque(false);
         if (onOpenSettings != null) {
-            DarkTheme.styleButton(settingsButton, DarkTheme.ButtonStyle.SECONDARY);
+            ModernUi.styleButton(settingsButton, DarkTheme.ButtonStyle.SECONDARY);
             settingsButton.addActionListener(e -> onOpenSettings.run());
             footer.add(settingsButton);
         }
-        DarkTheme.styleButton(clearButton, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(clearButton, DarkTheme.ButtonStyle.SECONDARY);
         clearButton.addActionListener(e -> clear());
         footer.add(clearButton);
 
         if (onClose != null) {
-            DarkTheme.styleButton(closeButton, DarkTheme.ButtonStyle.SECONDARY);
+            ModernUi.styleButton(closeButton, DarkTheme.ButtonStyle.SECONDARY);
             closeButton.addActionListener(e -> onClose.run());
             footer.add(closeButton);
         }
         add(footer, BorderLayout.SOUTH);
     }
 
+    private void applyTheme(ThemePalette p) {
+        setBackground(p.canvasBg);
+        dummyStatusLabel.setForeground(lastDummyEnabled ? p.textPrimary : p.textMuted);
+        countsLabel.setForeground(p.textPrimary);
+        sizesLabel.setForeground(p.accentHighlight);
+        timingLabel.setForeground(p.textMuted);
+
+        table.setBackground(p.canvasBg);
+        table.setForeground(p.textPrimary);
+        table.setGridColor(p.border);
+        table.setSelectionBackground(p.primaryStart);
+        table.setSelectionForeground(p.btnPrimaryFg);
+
+        JTableHeader header = table.getTableHeader();
+        header.setBackground(p.surfaceBg);
+        header.setForeground(p.textPrimary);
+
+        if (tableScroll != null) {
+            ModernUi.styleScrollPane(tableScroll, true);
+            tableScroll.getViewport().setBackground(p.canvasBg);
+        }
+        table.repaint();
+        repaint();
+    }
+
     public void updatePaddingStatus(boolean paddingEnabled, boolean dummyEnabled, long intervalMs) {
+        this.lastDummyEnabled = dummyEnabled;
+        ThemePalette p = ThemeManager.current();
         if (paddingEnabled) {
             modeBadge.setText("PADDING ON: Fixed " + PaddingHelper.FIXED_ENVELOPE_BYTES + " B");
-            modeBadge.setBackground(DarkTheme.SUCCESS_BG);
-            modeBadge.setForeground(DarkTheme.SUCCESS_FG);
-            modeBadge.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createLineBorder(DarkTheme.SUCCESS_FG, 1),
-                    BorderFactory.createEmptyBorder(2, 8, 2, 8)));
+            modeBadge.setTone(ModernUi.PillBadge.Tone.SUCCESS);
         } else {
             modeBadge.setText("PADDING OFF: Variable Size");
-            modeBadge.setBackground(DarkTheme.WARNING_BG);
-            modeBadge.setForeground(DarkTheme.WARNING_FG);
-            modeBadge.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createLineBorder(DarkTheme.WARNING_FG, 1),
-                    BorderFactory.createEmptyBorder(2, 8, 2, 8)));
+            modeBadge.setTone(ModernUi.PillBadge.Tone.WARNING);
         }
 
         if (dummyEnabled) {
             String secText = String.format(java.util.Locale.ROOT, "%.1fs", intervalMs / 1000.0);
             dummyStatusLabel.setText("Dummy cover traffic: ON (every " + secText + " when idle)");
-            dummyStatusLabel.setForeground(DarkTheme.TEXT_PRIMARY);
+            dummyStatusLabel.setForeground(p.textPrimary);
         } else {
             dummyStatusLabel.setText("Dummy cover traffic: OFF");
-            dummyStatusLabel.setForeground(DarkTheme.TEXT_MUTED);
+            dummyStatusLabel.setForeground(p.textMuted);
         }
     }
 
@@ -339,16 +364,17 @@ public final class TrafficMonitorPanel extends JPanel {
                 JTable tbl, Object value, boolean isSelected, boolean hasFocus, int row, int column) {
             Component comp = super.getTableCellRendererComponent(
                     tbl, value, isSelected, hasFocus, row, column);
+            ThemePalette p = ThemeManager.current();
             if (!isSelected) {
                 Object typeObj = tbl.getModel().getValueAt(row, 2);
                 boolean isDummy = "dummy".equals(typeObj);
-                comp.setBackground(row % 2 == 0 ? DarkTheme.BG_PRIMARY : DarkTheme.BG_PANEL);
+                comp.setBackground(row % 2 == 0 ? p.canvasBg : p.surfaceBg);
                 if (isDummy) {
-                    comp.setForeground(DarkTheme.TEXT_MUTED);
+                    comp.setForeground(p.textMuted);
                 } else if (column == 3 && Integer.valueOf(PaddingHelper.FIXED_ENVELOPE_BYTES).equals(value)) {
-                    comp.setForeground(DarkTheme.SUCCESS_FG);
+                    comp.setForeground(p.verifiedFg);
                 } else {
-                    comp.setForeground(DarkTheme.TEXT_PRIMARY);
+                    comp.setForeground(p.textPrimary);
                 }
             }
             return comp;

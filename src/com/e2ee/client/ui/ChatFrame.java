@@ -24,7 +24,6 @@ import com.e2ee.crypto.Keybook;
 
 import javax.crypto.SecretKey;
 import javax.swing.BorderFactory;
-import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
 import javax.swing.JButton;
 import javax.swing.JComboBox;
@@ -47,6 +46,7 @@ import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
+import java.awt.Insets;
 import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
@@ -108,8 +108,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private volatile String currentRoom;
 
     private final JLabel e2eeBanner = new JLabel();
-    private final JLabel directP2pBadge = new JLabel("Direct P2P");
-    private final JLabel mailboxBadge = new JLabel();
+    private final ModernUi.PillBadge directP2pBadge =
+            new ModernUi.PillBadge("Direct P2P", ModernUi.PillBadge.Tone.SUCCESS, true);
+    private final ModernUi.PillBadge mailboxBadge =
+            new ModernUi.PillBadge("", ModernUi.PillBadge.Tone.ACCENT, false);
     private final JLabel statusLabel = new JLabel("Connecting...");
     private final JLabel roomLabel = new JLabel();
     private final JLabel offlineBanner = new JLabel();
@@ -140,6 +142,32 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final KeyChangeBanner keyChangeBanner;
     private final SidebarPanel sidebarPanel;
     private Timer fileTimeoutTimer;
+
+    private ModernUi.AmbientPanel ambientRoot;
+    private JLabel timerLabel;
+    private JLabel membersHeader;
+    private JScrollPane transcriptScroll;
+    private JScrollPane messageScroll;
+    private JScrollPane membersScroll;
+    private boolean offlineBannerDanger;
+    private StatusTone statusTone = StatusTone.MUTED;
+    private MailboxTone mailboxTone = MailboxTone.ACCENT;
+    private Runnable themeUnsub;
+
+    private enum StatusTone {
+        MUTED,
+        ACCENT,
+        SUCCESS,
+        WARNING,
+        DANGER
+    }
+
+    private enum MailboxTone {
+        ACCENT,
+        SUCCESS,
+        WARNING,
+        DANGER
+    }
 
     private record DummyTarget(String roomId, List<String> members) {
     }
@@ -183,7 +211,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         this.sidebarPanel = createSidebarPanel(true, true, false);
 
         statusLabel.setText("Offline");
-        statusLabel.setForeground(DarkTheme.TEXT_MUTED);
+        statusTone = StatusTone.MUTED;
+        statusLabel.setForeground(ThemeManager.current().textMuted);
         initWindowLayoutAndTimers();
     }
 
@@ -246,7 +275,8 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         this.mailboxSyncClient = null;
 
         statusLabel.setText("P2P LAN Mode (No Server)");
-        statusLabel.setForeground(DarkTheme.SUCCESS_FG);
+        statusTone = StatusTone.SUCCESS;
+        statusLabel.setForeground(ThemeManager.current().verifiedFg);
         startP2pServices(true);
         initWindowLayoutAndTimers();
         SwingUtilities.invokeLater(() -> {
@@ -446,8 +476,11 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
 
     private void initWindowLayoutAndTimers() {
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
-        setMinimumSize(new Dimension(1080, 620));
+        setMinimumSize(new Dimension(1120, 660));
+        setPreferredSize(new Dimension(1240, 760));
         buildUi();
+        applyTheme(ThemeManager.current());
+        themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
         ephemeralManager.bindSwingTimer((nowMs, expiredCount) -> {
             transcriptPane.updateEphemeralCountdowns(nowMs);
             if (expiredCount > 0) {
@@ -492,72 +525,63 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void buildUi() {
-        JPanel root = new JPanel(new BorderLayout(8, 8));
-        root.setBackground(DarkTheme.BG_PANEL);
-        root.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        ambientRoot = new ModernUi.AmbientPanel(true);
+        ambientRoot.setLayout(new BorderLayout(10, 10));
+        ambientRoot.setBorder(BorderFactory.createEmptyBorder(10, 12, 12, 12));
 
         // Top section: E2EE security status + connection/room header + key change banner.
-        JPanel topStack = new JPanel(new BorderLayout(0, 6));
-        topStack.setBackground(DarkTheme.BG_PANEL);
+        JPanel topStack = new JPanel(new BorderLayout(0, 8));
+        topStack.setOpaque(false);
 
-        e2eeBanner.setOpaque(true);
-        e2eeBanner.setBackground(DarkTheme.BG_SURFACE);
-        e2eeBanner.setForeground(DarkTheme.ACCENT);
-        e2eeBanner.setFont(DarkTheme.UI_FONT_BOLD);
-        e2eeBanner.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(7, 10, 7, 10)));
-        topStack.add(e2eeBanner, BorderLayout.NORTH);
+        ModernUi.ModernCardPanel bannerCard = new ModernUi.ModernCardPanel(11, false);
+        bannerCard.setLayout(new BorderLayout(8, 0));
+        bannerCard.setBorder(BorderFactory.createEmptyBorder(6, 12, 6, 12));
+        JPanel bannerLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        bannerLeft.setOpaque(false);
+        bannerLeft.add(new ModernUi.ShieldEmblem(18));
+        e2eeBanner.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(12.5f));
+        bannerLeft.add(e2eeBanner);
+        bannerCard.add(bannerLeft, BorderLayout.CENTER);
+        topStack.add(bannerCard, BorderLayout.NORTH);
 
-        JPanel headerBar = new JPanel(new BorderLayout(8, 0));
-        headerBar.setBackground(DarkTheme.BG_SURFACE);
-        headerBar.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(6, 10, 6, 10)));
+        ModernUi.ModernCardPanel headerBar = new ModernUi.ModernCardPanel(14, true);
+        headerBar.setLayout(new BorderLayout(8, 0));
+        headerBar.setBorder(BorderFactory.createEmptyBorder(7, 12, 7, 12));
 
         updateRoomHeaderLabel();
         roomLabel.setFont(DarkTheme.UI_FONT_BOLD);
-        directP2pBadge.setOpaque(true);
-        directP2pBadge.setBackground(DarkTheme.SUCCESS_BG);
-        directP2pBadge.setForeground(DarkTheme.SUCCESS_FG);
-        directP2pBadge.setFont(DarkTheme.UI_FONT_BOLD);
-        directP2pBadge.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.SUCCESS_FG, 1),
-                BorderFactory.createEmptyBorder(2, 8, 2, 8)));
         directP2pBadge.setVisible(false);
-        mailboxBadge.setOpaque(true);
-        mailboxBadge.setBackground(DarkTheme.BG_PRIMARY);
-        mailboxBadge.setForeground(DarkTheme.ACCENT);
-        mailboxBadge.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(11f));
-        mailboxBadge.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(2, 8, 2, 8)));
         mailboxBadge.setVisible(false);
-        statusLabel.setForeground(DarkTheme.TEXT_MUTED);
 
-        JPanel leftHeader = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
-        leftHeader.setBackground(DarkTheme.BG_SURFACE);
+        JPanel leftHeader = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 2));
+        leftHeader.setOpaque(false);
         leftHeader.add(roomLabel);
         leftHeader.add(directP2pBadge);
         leftHeader.add(mailboxBadge);
         leftHeader.add(statusLabel);
 
         JPanel rightHeader = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
-        rightHeader.setBackground(DarkTheme.BG_SURFACE);
-        DarkTheme.styleButton(p2pButton, DarkTheme.ButtonStyle.SECONDARY);
+        rightHeader.setOpaque(false);
+
+        ModernUi.ThemeSelector themeSelector = new ModernUi.ThemeSelector(true);
+        themeSelector.setPreferredSize(new Dimension(142, 28));
+        rightHeader.add(themeSelector);
+
+        Insets headerBtnPad = new Insets(5, 10, 5, 10);
+        ModernUi.styleButton(p2pButton, DarkTheme.ButtonStyle.SECONDARY, headerBtnPad, 9);
         p2pButton.addActionListener(e -> openP2pDialog());
-        DarkTheme.styleButton(groupVaultButton, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(groupVaultButton, DarkTheme.ButtonStyle.SECONDARY, headerBtnPad, 9);
         groupVaultButton.addActionListener(e -> openGroupVaultDialog());
-        DarkTheme.styleButton(settingsButton, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(settingsButton, DarkTheme.ButtonStyle.SECONDARY, headerBtnPad, 9);
         settingsButton.addActionListener(e -> openSettingsDialog());
         JButton trafficMonitorBtn = new JButton("Traffic Monitor");
-        DarkTheme.styleButton(trafficMonitorBtn, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(trafficMonitorBtn, DarkTheme.ButtonStyle.SECONDARY, headerBtnPad, 9);
         trafficMonitorBtn.addActionListener(e -> {
             trafficMonitorDialog.setVisible(true);
             trafficMonitorDialog.toFront();
         });
         JButton inspectorBtn = new JButton("What Server Sees");
-        DarkTheme.styleButton(inspectorBtn, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(inspectorBtn, DarkTheme.ButtonStyle.SECONDARY, headerBtnPad, 9);
         inspectorBtn.addActionListener(e -> {
             inspectorDialog.setVisible(true);
             inspectorDialog.toFront();
@@ -566,7 +590,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 p2pOnlyMode
                         ? "Exit P2P"
                         : ((accountStorage != null || decoyMode) ? "Log Out" : "Disconnect"));
-        DarkTheme.styleButton(disconnectBtn, DarkTheme.ButtonStyle.DANGER);
+        ModernUi.styleButton(disconnectBtn, DarkTheme.ButtonStyle.DANGER, headerBtnPad, 9);
         disconnectBtn.addActionListener(e -> {
             shutdownClientAndVault(accountStorage != null && client != null);
             dispose();
@@ -603,39 +627,37 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         headerBar.add(rightHeader, BorderLayout.EAST);
         topStack.add(headerBar, BorderLayout.CENTER);
         topStack.add(keyChangeBanner, BorderLayout.SOUTH);
-        root.add(topStack, BorderLayout.NORTH);
+        ambientRoot.add(topStack, BorderLayout.NORTH);
 
         // Left: Contacts and Group Rooms sidebar.
-        root.add(sidebarPanel, BorderLayout.WEST);
+        ambientRoot.add(sidebarPanel, BorderLayout.WEST);
 
         // Center: offline DM warning banner + per-conversation tabs (Chat, Whiteboard, Code Pad).
-        JPanel centerPanel = new JPanel(new BorderLayout(0, 6));
-        centerPanel.setBackground(DarkTheme.BG_PANEL);
+        JPanel centerPanel = new JPanel(new BorderLayout(0, 8));
+        centerPanel.setOpaque(false);
 
         offlineBanner.setOpaque(true);
-        offlineBanner.setBackground(DarkTheme.WARNING_BG);
-        offlineBanner.setForeground(DarkTheme.WARNING_FG);
         offlineBanner.setFont(DarkTheme.UI_FONT_BOLD);
-        offlineBanner.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.WARNING_FG, 1),
-                BorderFactory.createEmptyBorder(7, 10, 7, 10)));
         offlineBanner.setVisible(false);
         centerPanel.add(offlineBanner, BorderLayout.NORTH);
 
-        JPanel chatTabPanel = new JPanel(new BorderLayout(0, 6));
-        chatTabPanel.setBackground(DarkTheme.BG_PANEL);
-        chatTabPanel.setBorder(BorderFactory.createEmptyBorder(6, 6, 6, 6));
-        chatTabPanel.add(new JScrollPane(transcriptPane), BorderLayout.CENTER);
+        JPanel chatTabPanel = new JPanel(new BorderLayout(0, 8));
+        chatTabPanel.setOpaque(false);
+        chatTabPanel.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
 
-        // Composer: Send File (direct chats) + multi-line message composer + self-destruct timer.
-        JPanel composer = new JPanel(new BorderLayout(8, 0));
-        composer.setBackground(DarkTheme.BG_PANEL);
+        transcriptPane.setTransparentBackdrop(true);
+        transcriptScroll = new JScrollPane(transcriptPane);
+        ModernUi.styleScrollPane(transcriptScroll, false);
+        transcriptScroll.getViewport().setOpaque(false);
+        chatTabPanel.add(transcriptScroll, BorderLayout.CENTER);
+
+        // Floating Composer card: Send File (direct chats) + message composer + self-destruct timer.
+        ModernUi.ModernCardPanel composerCard = new ModernUi.ModernCardPanel(14, true, true);
+        composerCard.setLayout(new BorderLayout(10, 0));
+        composerCard.setBorder(BorderFactory.createEmptyBorder(8, 10, 8, 10));
 
         messageArea.setLineWrap(true);
         messageArea.setWrapStyleWord(false);
-        messageArea.setBackground(DarkTheme.BG_SURFACE);
-        messageArea.setForeground(DarkTheme.TEXT_PRIMARY);
-        messageArea.setCaretColor(DarkTheme.TEXT_PRIMARY);
         messageArea.setFont(DarkTheme.MONO_FONT);
         messageArea.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
         messageArea.addKeyListener(new KeyAdapter() {
@@ -650,56 +672,52 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 }
             }
         });
-        JScrollPane messageScroll = new JScrollPane(messageArea);
-        messageScroll.setBorder(BorderFactory.createLineBorder(DarkTheme.BORDER, 1));
-        composer.add(messageScroll, BorderLayout.CENTER);
+        messageScroll = new JScrollPane(messageArea);
+        ModernUi.styleScrollPane(messageScroll, true);
+        composerCard.add(messageScroll, BorderLayout.CENTER);
 
         JPanel composerActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 4));
-        composerActions.setBackground(DarkTheme.BG_PANEL);
-        DarkTheme.styleButton(sendFileButton, DarkTheme.ButtonStyle.SECONDARY);
+        composerActions.setOpaque(false);
+        ModernUi.styleButton(sendFileButton, DarkTheme.ButtonStyle.SECONDARY, new Insets(6, 11, 6, 11), 9);
         sendFileButton.setToolTipText(
                 "Send encrypted file (max 10 MB: png, jpg, gif, webp, pdf, java, py, txt) in online direct chats");
         sendFileButton.addActionListener(e -> onSendFile());
-        JLabel timerLabel = new JLabel("Self-destruct:");
-        timerLabel.setForeground(DarkTheme.TEXT_MUTED);
-        timerLabel.setFont(DarkTheme.UI_FONT);
-        timerCombo.setBackground(DarkTheme.BG_SURFACE);
-        timerCombo.setForeground(DarkTheme.TEXT_PRIMARY);
-        timerCombo.setFont(DarkTheme.UI_FONT);
-        timerCombo.setFocusable(false);
+        timerLabel = new JLabel("Self-destruct:");
+        timerLabel.setFont(DarkTheme.UI_FONT.deriveFont(12f));
+        ModernUi.styleComboBox(timerCombo);
         timerCombo.setToolTipText("Auto-delete sent messages after timer expires");
-        DarkTheme.styleButton(sendButton, DarkTheme.ButtonStyle.PRIMARY);
+        ModernUi.styleButton(sendButton, DarkTheme.ButtonStyle.PRIMARY, new Insets(6, 16, 6, 16), 9);
         sendButton.addActionListener(e -> onSend());
         composerActions.add(sendFileButton);
         composerActions.add(timerLabel);
         composerActions.add(timerCombo);
         composerActions.add(sendButton);
-        composer.add(composerActions, BorderLayout.EAST);
+        composerCard.add(composerActions, BorderLayout.EAST);
 
-        JPanel chatBottomStack = new JPanel(new BorderLayout(0, 6));
-        chatBottomStack.setBackground(DarkTheme.BG_PANEL);
+        JPanel chatBottomStack = new JPanel(new BorderLayout(0, 8));
+        chatBottomStack.setOpaque(false);
         chatBottomStack.add(fileTransferPanel, BorderLayout.NORTH);
-        chatBottomStack.add(composer, BorderLayout.SOUTH);
+        chatBottomStack.add(composerCard, BorderLayout.SOUTH);
         chatTabPanel.add(chatBottomStack, BorderLayout.SOUTH);
 
-        DarkTheme.styleTabbedPane(conversationTabs);
+        ModernUi.styleTabbedPane(conversationTabs);
         conversationTabs.addTab("Chat", chatTabPanel);
         conversationTabs.addTab("Whiteboard", whiteboardPanel);
         conversationTabs.addTab("Code Pad", codePadPanel);
         centerPanel.add(conversationTabs, BorderLayout.CENTER);
-        root.add(centerPanel, BorderLayout.CENTER);
+        ambientRoot.add(centerPanel, BorderLayout.CENTER);
 
         // Right: room members list from PRESENCE control frames + Verify Peer action.
-        JPanel sidePanel = new JPanel(new BorderLayout(0, 6));
-        sidePanel.setPreferredSize(new Dimension(210, 0));
-        sidePanel.setBackground(DarkTheme.BG_PANEL);
-        JLabel membersHeader = new JLabel("Room Members");
+        ModernUi.ModernCardPanel sidePanel = new ModernUi.ModernCardPanel(14, false);
+        sidePanel.setLayout(new BorderLayout(0, 8));
+        sidePanel.setPreferredSize(new Dimension(222, 0));
+        sidePanel.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        membersHeader = new JLabel("Room Members");
         membersHeader.setFont(DarkTheme.UI_FONT_BOLD);
         membersHeader.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
         sidePanel.add(membersHeader, BorderLayout.NORTH);
 
-        membersList.setBackground(DarkTheme.BG_SURFACE);
-        membersList.setForeground(DarkTheme.TEXT_PRIMARY);
+        membersList.setOpaque(false);
         membersList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         membersList.setCellRenderer(new MemberCellRenderer());
         membersList.addListSelectionListener(e -> {
@@ -718,15 +736,62 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 }
             }
         });
-        sidePanel.add(new JScrollPane(membersList), BorderLayout.CENTER);
+        membersScroll = new JScrollPane(membersList);
+        ModernUi.styleScrollPane(membersScroll, false);
+        membersScroll.getViewport().setOpaque(false);
+        sidePanel.add(membersScroll, BorderLayout.CENTER);
 
         verifyPeerButton.setEnabled(false);
-        DarkTheme.styleButton(verifyPeerButton, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(verifyPeerButton, DarkTheme.ButtonStyle.SECONDARY, new Insets(6, 12, 6, 12), 9);
         verifyPeerButton.addActionListener(e -> onVerifySelectedPeer());
         sidePanel.add(verifyPeerButton, BorderLayout.SOUTH);
-        root.add(sidePanel, BorderLayout.EAST);
+        ambientRoot.add(sidePanel, BorderLayout.EAST);
 
-        setContentPane(root);
+        setContentPane(ambientRoot);
+    }
+
+    private void applyTheme(ThemePalette p) {
+        if (ambientRoot != null) {
+            ambientRoot.syncAnimationWithTheme();
+        }
+        roomLabel.setForeground(p.textPrimary);
+        if (membersHeader != null) {
+            membersHeader.setForeground(p.textPrimary);
+        }
+        if (timerLabel != null) {
+            timerLabel.setForeground(p.textMuted);
+        }
+        ModernUi.styleComboBox(timerCombo);
+        messageArea.setBackground(p.inputBg);
+        messageArea.setForeground(p.textPrimary);
+        messageArea.setCaretColor(p.textPrimary);
+        messageArea.setSelectionColor(p.primaryStart);
+        messageArea.setSelectedTextColor(p.selectionForeground());
+        if (messageScroll != null) {
+            ModernUi.styleScrollPane(messageScroll, true);
+            messageScroll.getViewport().setBackground(p.inputBg);
+        }
+        membersList.setForeground(p.textPrimary);
+        membersList.repaint();
+        applyStatusForeground(p);
+        if (offlineBanner.isVisible()) {
+            applyOfflineBannerStyle(offlineBannerDanger);
+        }
+        if (mailboxBadge.isVisible()) {
+            applyMailboxBadgeTone(mailboxTone);
+        }
+        updateE2eeBanner();
+        repaint();
+    }
+
+    private void applyStatusForeground(ThemePalette p) {
+        statusLabel.setForeground(switch (statusTone) {
+            case ACCENT -> p.accentHighlight;
+            case SUCCESS -> p.verifiedFg;
+            case WARNING -> p.warningFg;
+            case DANGER -> p.dangerFg;
+            case MUTED -> p.textMuted;
+        });
     }
 
     private void updateRoomHeaderLabel() {
@@ -1232,9 +1297,11 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void applyOfflineBannerStyle(boolean danger) {
-        Color bg = danger ? DarkTheme.DANGER_BG : DarkTheme.WARNING_BG;
-        Color fg = danger ? DarkTheme.DANGER_FG : DarkTheme.WARNING_FG;
-        Color border = danger ? DarkTheme.DANGER : DarkTheme.WARNING_FG;
+        this.offlineBannerDanger = danger;
+        ThemePalette p = ThemeManager.current();
+        Color bg = danger ? p.dangerBg : p.warningBg;
+        Color fg = danger ? p.dangerFg : p.warningFg;
+        Color border = danger ? p.dangerColor : p.warningBorder;
         offlineBanner.setBackground(bg);
         offlineBanner.setForeground(fg);
         offlineBanner.setBorder(BorderFactory.createCompoundBorder(
@@ -1327,13 +1394,14 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 : "E2EE Active (RSA-2048 OAEP + AES-256-GCM + ECDSA P-256)";
         StringBuilder sb = new StringBuilder(prefix + "   |   Room peers: ");
         sb.append(pinnedInRoom).append(" pinned, ").append(verifiedInRoom).append(" verified");
+        ThemePalette p = ThemeManager.current();
         if (blockedInRoom > 0) {
             sb.append(", ").append(blockedInRoom).append(" BLOCKED");
-            e2eeBanner.setForeground(DarkTheme.DANGER_FG);
+            e2eeBanner.setForeground(p.dangerFg);
         } else if (pinnedInRoom > 0 && verifiedInRoom == pinnedInRoom) {
-            e2eeBanner.setForeground(DarkTheme.SUCCESS_FG);
+            e2eeBanner.setForeground(p.verifiedFg);
         } else {
-            e2eeBanner.setForeground(DarkTheme.ACCENT);
+            e2eeBanner.setForeground(p.accentHighlight);
         }
         e2eeBanner.setText(sb.toString());
     }
@@ -1475,8 +1543,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     @Override
     public void onConnected() {
         SwingUtilities.invokeLater(() -> {
+            statusTone = StatusTone.ACCENT;
             statusLabel.setText("Connected");
-            statusLabel.setForeground(DarkTheme.ACCENT);
+            applyStatusForeground(ThemeManager.current());
             appendSystem("Connected to " + client.getHost() + ":" + client.getPort()
                     + " (loaded RSA-2048 & ECDSA P-256 keys)");
             for (String roomId : client.getJoinedRooms()) {
@@ -1489,8 +1558,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     @Override
     public void onDisconnected(String reason) {
         SwingUtilities.invokeLater(() -> {
+            statusTone = StatusTone.DANGER;
             statusLabel.setText("Disconnected");
-            statusLabel.setForeground(DarkTheme.DANGER);
+            applyStatusForeground(ThemeManager.current());
             presenceByRoom.clear();
             currentRoomMembers.clear();
             membersModel.clear();
@@ -1502,8 +1572,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     @Override
     public void onReconnecting(int attempt, long delayMs) {
         SwingUtilities.invokeLater(() -> {
+            statusTone = StatusTone.WARNING;
             statusLabel.setText("Reconnecting in " + (delayMs / 1000) + "s (attempt " + attempt + ")...");
-            statusLabel.setForeground(DarkTheme.WARNING_FG);
+            applyStatusForeground(ThemeManager.current());
             appendSystem("Reconnecting (attempt " + attempt + ") in " + delayMs + " ms...");
         });
     }
@@ -1548,16 +1619,13 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 String reason = control.get("reason");
                 String roomId = control.get("roomId");
                 if ("replaced".equals(reason)) {
+                    statusTone = StatusTone.DANGER;
                     statusLabel.setText("Replaced by new login");
-                    statusLabel.setForeground(DarkTheme.DANGER);
+                    applyStatusForeground(ThemeManager.current());
                     appendSystem("SESSION REPLACED: Another connection logged into this account.");
                     refreshOfflineBannerAndComposer();
                 } else if ("mailbox-full".equals(reason)) {
-                    showMailboxBadge(
-                            "Mailbox Full",
-                            DarkTheme.DANGER_BG,
-                            DarkTheme.DANGER_FG,
-                            DarkTheme.DANGER);
+                    showMailboxBadge("Mailbox Full", MailboxTone.DANGER);
                     appendSystem("Offline mailbox full for "
                             + (roomId != null ? roomId : "recipient")
                             + " (limit: 200 envelopes / 2 MiB per recipient, 100 per sender).");
@@ -1843,15 +1911,22 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
     }
 
-    private void showMailboxBadge(String text, Color bg, Color fg, Color border) {
+    private void showMailboxBadge(String text, MailboxTone tone) {
+        this.mailboxTone = tone;
         mailboxBadge.setText(text);
-        mailboxBadge.setBackground(bg);
-        mailboxBadge.setForeground(fg);
-        mailboxBadge.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(border, 1),
-                BorderFactory.createEmptyBorder(2, 8, 2, 8)));
+        applyMailboxBadgeTone(tone);
         mailboxBadge.setVisible(true);
         revalidate();
+    }
+
+    private void applyMailboxBadgeTone(MailboxTone tone) {
+        ModernUi.PillBadge.Tone pillTone = switch (tone) {
+            case SUCCESS -> ModernUi.PillBadge.Tone.SUCCESS;
+            case WARNING -> ModernUi.PillBadge.Tone.WARNING;
+            case DANGER -> ModernUi.PillBadge.Tone.DANGER;
+            case ACCENT -> ModernUi.PillBadge.Tone.ACCENT;
+        };
+        mailboxBadge.setTone(pillTone);
     }
 
     private final class MailboxClientListener implements MailboxSyncClient.Listener {
@@ -1904,9 +1979,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 String roomId, String recipient, String type, long expiresAtMs) {
             SwingUtilities.invokeLater(() -> showMailboxBadge(
                     "Mailbox: Queued for " + recipient,
-                    DarkTheme.WARNING_BG,
-                    DarkTheme.WARNING_FG,
-                    DarkTheme.WARNING_FG));
+                    MailboxTone.WARNING));
         }
 
         @Override
@@ -1915,9 +1988,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 SwingUtilities.invokeLater(() -> {
                     showMailboxBadge(
                             "Mailbox: Synced " + deliveredCount,
-                            DarkTheme.SUCCESS_BG,
-                            DarkTheme.SUCCESS_FG,
-                            DarkTheme.SUCCESS_FG);
+                            MailboxTone.SUCCESS);
                     appendSystem("Offline mailbox sync complete: processed "
                             + deliveredCount + " queued envelope(s).");
                 });
@@ -2445,6 +2516,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
 
     private void shutdownClientAndVault(boolean logout) {
         shuttingDown = true;
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
         for (CompletableFuture<Boolean> pendingSave : pendingMailboxSaves) {
             pendingSave.complete(false);
         }
@@ -2495,44 +2570,48 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
     }
 
-    private final class MemberCellRenderer extends DefaultListCellRenderer {
+    private final class MemberCellRenderer extends JPanel
+            implements javax.swing.ListCellRenderer<String> {
 
         private static final long serialVersionUID = 1L;
+        private final ModernUi.AvatarBadge avatar = new ModernUi.AvatarBadge("?", 22, false, false);
+        private final JLabel nameLabel = new JLabel();
+
+        MemberCellRenderer() {
+            setLayout(new BorderLayout(7, 0));
+            setBorder(BorderFactory.createEmptyBorder(4, 6, 4, 6));
+            setOpaque(true);
+            add(avatar, BorderLayout.WEST);
+            nameLabel.setFont(DarkTheme.UI_FONT);
+            add(nameLabel, BorderLayout.CENTER);
+        }
 
         @Override
         public Component getListCellRendererComponent(
-                JList<?> list, Object value, int index, boolean isSelected, boolean cellHasFocus) {
-            JLabel label = (JLabel) super.getListCellRendererComponent(
-                    list, value, index, isSelected, cellHasFocus);
-            String userId = String.valueOf(value);
+                JList<? extends String> list, String value, int index, boolean isSelected, boolean cellHasFocus) {
+            ThemePalette p = ThemeManager.current();
+            String userId = value == null ? "" : value;
+            avatar.setState(userId, false, false);
+
+            setBackground(isSelected ? p.primaryStart : p.surfaceBg);
+
             if (userId.equals(session.getUserId())) {
-                label.setText(userId + " (you)");
-                if (!isSelected) {
-                    label.setForeground(DarkTheme.TEXT_MUTED);
-                }
+                nameLabel.setText(userId + " (you)");
+                nameLabel.setForeground(isSelected ? p.btnPrimaryFg : p.textMuted);
             } else if (session.isPeerBlocked(userId)) {
-                label.setText(userId + " [BLOCKED]");
-                if (!isSelected) {
-                    label.setForeground(DarkTheme.DANGER_FG);
-                }
+                nameLabel.setText(userId + " [BLOCKED]");
+                nameLabel.setForeground(isSelected ? p.btnPrimaryFg : p.dangerFg);
             } else if (session.isPeerVerified(userId)) {
-                label.setText(userId + " [Verified]");
-                if (!isSelected) {
-                    label.setForeground(DarkTheme.SUCCESS_FG);
-                }
+                nameLabel.setText(userId + " [Verified]");
+                nameLabel.setForeground(isSelected ? p.btnPrimaryFg : p.verifiedFg);
             } else if (session.getKeybook().contains(userId)) {
-                label.setText(userId + " [Unverified]");
-                if (!isSelected) {
-                    label.setForeground(DarkTheme.TEXT_PRIMARY);
-                }
+                nameLabel.setText(userId + " [Unverified]");
+                nameLabel.setForeground(isSelected ? p.btnPrimaryFg : p.textPrimary);
             } else {
-                label.setText(userId + " [Pending]");
-                if (!isSelected) {
-                    label.setForeground(DarkTheme.TEXT_MUTED);
-                }
+                nameLabel.setText(userId + " [Pending]");
+                nameLabel.setForeground(isSelected ? p.btnPrimaryFg : p.textMuted);
             }
-            label.setBorder(BorderFactory.createEmptyBorder(3, 6, 3, 6));
-            return label;
+            return this;
         }
     }
 }

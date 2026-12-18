@@ -20,7 +20,9 @@ import java.awt.Insets;
 import java.awt.RenderingHints;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.geom.Ellipse2D;
 import java.awt.geom.Path2D;
+import java.awt.geom.RoundRectangle2D;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,6 +49,8 @@ public final class WhiteboardPanel extends JPanel {
     private final List<JButton> colorButtons = new ArrayList<>();
     private final JComboBox<Integer> widthCombo = new JComboBox<>(WIDTH_OPTIONS);
     private final JButton clearButton = new JButton("Clear");
+    private final JLabel colorLabel = new JLabel("Color:");
+    private final JLabel widthLabel = new JLabel("  Width:");
     private final JLabel statusLabel = new JLabel("0 strokes");
     private final CanvasPanel canvas = new CanvasPanel();
     private final Timer batchTimer;
@@ -56,33 +60,57 @@ public final class WhiteboardPanel extends JPanel {
     private String selectedColorHex = WhiteboardCodec.PRESET_COLORS.get(0);
     private int selectedWidth = 4;
     private WhiteboardCodec.StrokeBatcher activeBatcher;
+    private Runnable themeUnsub;
 
     public WhiteboardPanel(BiConsumer<String, WhiteboardCodec.Payload> sendPayloadCallback) {
         this.sendPayloadCallback = sendPayloadCallback;
-        setLayout(new BorderLayout(0, 6));
-        setBackground(DarkTheme.BG_PANEL);
-        setBorder(BorderFactory.createEmptyBorder(6, 6, 6, 6));
+        setLayout(new BorderLayout(0, 8));
+        setOpaque(false);
+        setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
 
         add(buildToolbar(), BorderLayout.NORTH);
         add(canvas, BorderLayout.CENTER);
+        applyTheme(ThemeManager.current());
 
         batchTimer = new Timer((int) WhiteboardCodec.BATCH_INTERVAL_MS, e -> onBatchTimerTick());
         batchTimer.setCoalesce(true);
     }
 
+    @Override
+    public void addNotify() {
+        super.addNotify();
+        if (themeUnsub == null) {
+            themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
+        }
+    }
+
+    @Override
+    public void removeNotify() {
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
+        super.removeNotify();
+    }
+
+    private void applyTheme(ThemePalette p) {
+        colorLabel.setForeground(p.textMuted);
+        widthLabel.setForeground(p.textMuted);
+        statusLabel.setForeground(p.textMuted);
+        ModernUi.styleComboBox(widthCombo);
+        updateColorButtonSelection();
+        repaint();
+    }
+
     private JPanel buildToolbar() {
-        JPanel toolbar = new JPanel(new BorderLayout(8, 4));
-        toolbar.setBackground(DarkTheme.BG_SURFACE);
-        toolbar.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(5, 8, 5, 8)));
+        ModernUi.ModernCardPanel toolbar = new ModernUi.ModernCardPanel(12, true);
+        toolbar.setLayout(new BorderLayout(8, 4));
+        toolbar.setBorder(BorderFactory.createEmptyBorder(7, 12, 7, 12));
 
-        JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
-        left.setBackground(DarkTheme.BG_SURFACE);
+        JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        left.setOpaque(false);
 
-        JLabel colorLabel = new JLabel("Color:");
-        colorLabel.setForeground(DarkTheme.TEXT_MUTED);
-        colorLabel.setFont(DarkTheme.UI_FONT);
+        colorLabel.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(12f));
         left.add(colorLabel);
 
         for (String hex : WhiteboardCodec.PRESET_COLORS) {
@@ -92,16 +120,11 @@ public final class WhiteboardPanel extends JPanel {
         }
         updateColorButtonSelection();
 
-        JLabel widthLabel = new JLabel("  Width:");
-        widthLabel.setForeground(DarkTheme.TEXT_MUTED);
-        widthLabel.setFont(DarkTheme.UI_FONT);
+        widthLabel.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(12f));
         left.add(widthLabel);
 
         widthCombo.setSelectedItem(selectedWidth);
-        widthCombo.setBackground(DarkTheme.BG_PANEL);
-        widthCombo.setForeground(DarkTheme.TEXT_PRIMARY);
-        widthCombo.setFont(DarkTheme.UI_FONT);
-        widthCombo.setFocusable(false);
+        ModernUi.styleComboBox(widthCombo);
         widthCombo.addActionListener(e -> {
             Object val = widthCombo.getSelectedItem();
             if (val instanceof Integer w) {
@@ -110,30 +133,58 @@ public final class WhiteboardPanel extends JPanel {
         });
         left.add(widthCombo);
 
-        DarkTheme.styleButton(clearButton, DarkTheme.ButtonStyle.DANGER, new Insets(3, 10, 3, 10));
+        ModernUi.styleButton(clearButton, DarkTheme.ButtonStyle.DANGER, new Insets(4, 11, 4, 11), 8);
         clearButton.addActionListener(e -> onClearClicked());
         left.add(clearButton);
 
         toolbar.add(left, BorderLayout.WEST);
 
-        statusLabel.setForeground(DarkTheme.TEXT_MUTED);
-        statusLabel.setFont(DarkTheme.UI_FONT);
+        statusLabel.setFont(DarkTheme.UI_FONT.deriveFont(12f));
         toolbar.add(statusLabel, BorderLayout.EAST);
         return toolbar;
     }
 
     private JButton createColorButton(String hex) {
         Color swatchColor = Color.decode(hex);
-        JButton btn = new JButton(" ");
+        JButton btn = new JButton(" ") {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected void paintComponent(Graphics g) {
+                ThemePalette p = ThemeManager.current();
+                boolean active = hex.equalsIgnoreCase(selectedColorHex);
+                int w = getWidth();
+                int h = getHeight();
+                Graphics2D g2 = (Graphics2D) g.create();
+                try {
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    if (active) {
+                        g2.setStroke(new BasicStroke(2f));
+                        g2.setColor(p.textPrimary);
+                        g2.draw(new Ellipse2D.Float(1.5f, 1.5f, w - 3f, h - 3f));
+                    }
+                    int pad = active ? 4 : 3;
+                    g2.setColor(swatchColor);
+                    g2.fill(new Ellipse2D.Float(pad, pad, w - pad * 2f, h - pad * 2f));
+                    if (!active) {
+                        g2.setStroke(new BasicStroke(1f));
+                        g2.setColor(p.border);
+                        g2.draw(new Ellipse2D.Float(pad, pad, w - pad * 2f, h - pad * 2f));
+                    }
+                } finally {
+                    g2.dispose();
+                }
+            }
+        };
         btn.putClientProperty("swatchHex", hex);
-        btn.setPreferredSize(new Dimension(24, 22));
-        btn.setMinimumSize(new Dimension(24, 22));
+        btn.setPreferredSize(new Dimension(24, 24));
+        btn.setMinimumSize(new Dimension(24, 24));
         btn.setMargin(new Insets(0, 0, 0, 0));
-        btn.setOpaque(true);
-        btn.setContentAreaFilled(true);
+        btn.setOpaque(false);
+        btn.setContentAreaFilled(false);
+        btn.setBorderPainted(false);
         btn.setFocusPainted(false);
-        btn.setBackground(swatchColor);
-        btn.setForeground(swatchColor);
+        btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         btn.setToolTipText("Stroke color " + hex);
         btn.addActionListener(e -> {
             selectedColorHex = hex;
@@ -144,11 +195,7 @@ public final class WhiteboardPanel extends JPanel {
 
     private void updateColorButtonSelection() {
         for (JButton btn : colorButtons) {
-            String hex = String.valueOf(btn.getClientProperty("swatchHex"));
-            boolean active = hex.equalsIgnoreCase(selectedColorHex);
-            btn.setBorder(active
-                    ? BorderFactory.createLineBorder(Color.WHITE, 2)
-                    : BorderFactory.createLineBorder(DarkTheme.BORDER, 1));
+            btn.repaint();
         }
     }
 
@@ -263,8 +310,7 @@ public final class WhiteboardPanel extends JPanel {
         private static final long serialVersionUID = 1L;
 
         CanvasPanel() {
-            setBackground(DarkTheme.BG_PRIMARY);
-            setBorder(BorderFactory.createLineBorder(DarkTheme.BORDER, 1));
+            setOpaque(false);
             setPreferredSize(new Dimension(640, 360));
 
             MouseAdapter mouse = new MouseAdapter() {
@@ -317,7 +363,6 @@ public final class WhiteboardPanel extends JPanel {
             WhiteboardCodec.Point pt =
                     WhiteboardCodec.normalizePoint(px, py, Math.max(1, getWidth()), Math.max(1, getHeight()));
             activeBatcher.addPoint(pt);
-            // Apply immediately to local canvas for zero-latency drawing feedback.
             WhiteboardCodec.StrokePayload localPatch = new WhiteboardCodec.StrokePayload(
                     activeBatcher.getId(), selectedColorHex, selectedWidth, List.of(pt));
             List<WhiteboardCodec.Stroke> current = strokesByRoom.getOrDefault(currentRoomId, List.of());
@@ -328,12 +373,20 @@ public final class WhiteboardPanel extends JPanel {
 
         @Override
         protected void paintComponent(Graphics g) {
-            super.paintComponent(g);
+            ThemePalette p = ThemeManager.current();
             Graphics2D g2 = (Graphics2D) g.create();
             try {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                 int w = Math.max(1, getWidth());
                 int h = Math.max(1, getHeight());
+
+                RoundRectangle2D.Float bg = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 14, 14);
+                g2.setColor(p.lightMode ? p.surfaceBg : p.codeBg);
+                g2.fill(bg);
+                g2.setColor(p.border);
+                g2.setStroke(new BasicStroke(1f));
+                g2.draw(bg);
+
                 List<WhiteboardCodec.Stroke> strokes =
                         strokesByRoom.getOrDefault(currentRoomId, List.of());
                 for (WhiteboardCodec.Stroke stroke : strokes) {

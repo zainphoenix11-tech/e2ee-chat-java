@@ -3,10 +3,14 @@ package com.e2ee.client.ui;
 import com.e2ee.client.EphemeralMessageManager;
 
 import javax.swing.BorderFactory;
+import javax.swing.Box;
+import javax.swing.BoxLayout;
 import javax.swing.JButton;
+import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
+import javax.swing.JTextArea;
 import javax.swing.JTextPane;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
@@ -15,17 +19,28 @@ import javax.swing.text.BadLocationException;
 import javax.swing.text.SimpleAttributeSet;
 import javax.swing.text.StyleConstants;
 import javax.swing.text.StyledDocument;
+import java.awt.AlphaComposite;
+import java.awt.BasicStroke;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
+import java.awt.FlowLayout;
+import java.awt.Font;
 import java.awt.FontMetrics;
+import java.awt.GradientPaint;
+import java.awt.Graphics;
+import java.awt.Graphics2D;
 import java.awt.HeadlessException;
 import java.awt.Insets;
+import java.awt.RenderingHints;
 import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.ComponentAdapter;
 import java.awt.event.ComponentEvent;
+import java.awt.geom.Arc2D;
+import java.awt.geom.Ellipse2D;
+import java.awt.geom.RoundRectangle2D;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -36,12 +51,12 @@ import java.util.List;
 import java.util.function.Consumer;
 
 /**
- * {@link JTextPane} transcript and message renderer supporting fenced/unfenced code snippets with
- * line numbers, scratch-built syntax highlighting, a Copy button, and removable self-destructing
- * messages (Specs 3.1 &amp; 4.1).
+ * {@link JTextPane} transcript and message renderer supporting modern animated rounded bubbles,
+ * deterministic avatar badges, circular ephemeral countdown rings, and syntax-highlighted code
+ * cards with line numbers and a rounded Copy button.
  *
- * <p>All text segments and code tokens are inserted directly into {@link StyledDocument} as plain
- * character runs (never HTML), preventing markup injection.
+ * <p>All text segments and code tokens are inserted directly as plain text (never HTML), preventing
+ * markup injection.
  */
 public final class CodeMessagePane extends JTextPane {
 
@@ -49,13 +64,6 @@ public final class CodeMessagePane extends JTextPane {
     private static final int MAX_VISIBLE_CODE_LINES = 18;
     private static final DateTimeFormatter TIME_FMT =
             DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
-
-    private static final Color CODE_BG = new Color(0x13, 0x16, 0x1C);
-    private static final Color CODE_HEADER_BG = new Color(0x22, 0x26, 0x30);
-    private static final Color TOK_KEYWORD_FG = new Color(0x7D, 0xD3, 0xFC);
-    private static final Color TOK_STRING_FG = new Color(0x86, 0xEF, 0xAC);
-    private static final Color TOK_COMMENT_FG = new Color(0x9A, 0xA2, 0xB2);
-    private static final Color TOK_NUMBER_FG = new Color(0xFC, 0xD3, 0x4D);
 
     private interface TranscriptItem {
     }
@@ -69,19 +77,27 @@ public final class CodeMessagePane extends JTextPane {
         final boolean own;
         final String persistentText;
         final EphemeralMessageManager.EphemeralEntry ephemeralEntry;
-        JLabel countdownLabel;
+        final long totalTtlMs;
+        float animProgress;
+        CountdownRingBadge countdownBadge;
+        MessageBubbleRow rowComponent;
 
         ChatItem(
                 long ts,
                 String sender,
                 boolean own,
                 String persistentText,
-                EphemeralMessageManager.EphemeralEntry ephemeralEntry) {
+                EphemeralMessageManager.EphemeralEntry ephemeralEntry,
+                boolean animate) {
             this.ts = ts;
             this.sender = sender;
             this.own = own;
             this.persistentText = persistentText;
             this.ephemeralEntry = ephemeralEntry;
+            this.totalTtlMs = ephemeralEntry != null
+                    ? Math.max(1L, ephemeralEntry.expiresAt() - ephemeralEntry.ts())
+                    : 0L;
+            this.animProgress = animate ? 0f : 1f;
         }
 
         String resolveText() {
@@ -89,6 +105,80 @@ public final class CodeMessagePane extends JTextPane {
                 return ephemeralEntry.decodeText();
             }
             return persistentText == null ? "" : persistentText;
+        }
+    }
+
+    /**
+     * Circular painted countdown ring + crisp label for self-destructing ephemeral messages.
+     */
+    private static final class CountdownRingBadge extends JPanel {
+        private static final long serialVersionUID = 1L;
+        private final long totalTtlMs;
+        private long remainingMs;
+        private final JLabel textLabel = new JLabel();
+
+        CountdownRingBadge(EphemeralMessageManager.EphemeralEntry entry, long nowMs) {
+            this.totalTtlMs = Math.max(1L, entry.expiresAt() - entry.ts());
+            this.remainingMs = Math.max(0L, entry.expiresAt() - nowMs);
+            setOpaque(false);
+            setLayout(new BorderLayout(6, 0));
+            setBorder(BorderFactory.createEmptyBorder(2, 24, 2, 8));
+
+            textLabel.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(11f));
+            update(entry, nowMs);
+            add(textLabel, BorderLayout.CENTER);
+        }
+
+        void update(EphemeralMessageManager.EphemeralEntry entry, long nowMs) {
+            this.remainingMs = Math.max(0L, entry.expiresAt() - nowMs);
+            textLabel.setText(formatCountdownBadge(entry, nowMs));
+            ThemePalette p = ThemeManager.current();
+            textLabel.setForeground(p.warningFg);
+            repaint();
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            ThemePalette p = ThemeManager.current();
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                RoundRectangle2D.Float pill = new RoundRectangle2D.Float(
+                        0.5f, 0.5f, w - 1f, h - 1f, h - 1f, h - 1f);
+                g2.setColor(p.warningBg);
+                g2.fill(pill);
+                g2.setStroke(new BasicStroke(1f));
+                g2.setColor(p.warningBorder);
+                g2.draw(pill);
+
+                int ringSize = 13;
+                int rx = 6;
+                int ry = (h - ringSize) / 2;
+                g2.setStroke(new BasicStroke(2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.setColor(ModernUi.withAlpha(p.warningBorder, 65));
+                g2.draw(new Ellipse2D.Float(rx, ry, ringSize, ringSize));
+
+                float fraction = Math.max(0f, Math.min(1f, (float) remainingMs / (float) totalTtlMs));
+                if (fraction > 0f) {
+                    if (!p.countdownStart.equals(p.countdownEnd)) {
+                        g2.setPaint(new GradientPaint(
+                                rx, ry, p.countdownStart,
+                                rx + ringSize, ry + ringSize, p.countdownEnd));
+                    } else {
+                        g2.setColor(p.countdownStart);
+                    }
+                    g2.draw(new Arc2D.Float(
+                            rx, ry, ringSize, ringSize, 90f, -360f * fraction, Arc2D.OPEN));
+                }
+            } finally {
+                g2.dispose();
+            }
+            super.paintComponent(g);
         }
     }
 
@@ -104,6 +194,8 @@ public final class CodeMessagePane extends JTextPane {
         private final JButton copyButton = new JButton("Copy");
         private final JTextPane codePane;
         private final JScrollPane codeScroll;
+        private final JPanel headerPanel;
+        private final JLabel langLabel;
         private final int lineCount;
         private final int headerHeight;
 
@@ -120,24 +212,27 @@ public final class CodeMessagePane extends JTextPane {
             this.language = language;
             this.code = code;
 
+            ThemePalette p = ThemeManager.current();
             setLayout(new BorderLayout());
-            setBackground(CODE_BG);
-            setBorder(BorderFactory.createLineBorder(DarkTheme.BORDER, 1));
+            setOpaque(false);
+            setBorder(BorderFactory.createEmptyBorder(2, 2, 2, 2));
+            setAlignmentX(Component.LEFT_ALIGNMENT);
             setAlignmentY(0.85f);
 
-            JPanel header = new JPanel(new BorderLayout(8, 0));
-            header.setBackground(CODE_HEADER_BG);
-            header.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createMatteBorder(0, 0, 1, 0, DarkTheme.BORDER),
-                    BorderFactory.createEmptyBorder(4, 8, 4, 8)));
+            this.headerPanel = new JPanel(new BorderLayout(8, 0));
+            headerPanel.setBackground(p.codeHeaderBg);
+            headerPanel.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, p.codeBorder),
+                    BorderFactory.createEmptyBorder(5, 10, 5, 8)));
 
-            JLabel langLabel = new JLabel(language.displayLabel());
-            langLabel.setFont(DarkTheme.UI_FONT_BOLD);
-            langLabel.setForeground(DarkTheme.TEXT_MUTED);
-            header.add(langLabel, BorderLayout.WEST);
+            this.langLabel = new JLabel(language.displayLabel());
+            langLabel.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(11.5f));
+            langLabel.setForeground(p.textMuted);
+            headerPanel.add(langLabel, BorderLayout.WEST);
 
-            DarkTheme.styleButton(
-                    copyButton, DarkTheme.ButtonStyle.SECONDARY, new Insets(2, 10, 2, 10));
+            ModernUi.styleButton(
+                    copyButton, DarkTheme.ButtonStyle.SECONDARY, new Insets(3, 10, 3, 10), 8);
+            copyButton.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(11.5f));
             copyButton.addActionListener(e -> {
                 copyHandler.accept(code);
                 copyButton.setText("Copied");
@@ -145,9 +240,9 @@ public final class CodeMessagePane extends JTextPane {
                 resetTimer.setRepeats(false);
                 resetTimer.start();
             });
-            header.add(copyButton, BorderLayout.EAST);
-            add(header, BorderLayout.NORTH);
-            this.headerHeight = Math.max(28, header.getPreferredSize().height);
+            headerPanel.add(copyButton, BorderLayout.EAST);
+            add(headerPanel, BorderLayout.NORTH);
+            this.headerHeight = Math.max(30, headerPanel.getPreferredSize().height);
 
             this.codePane = new JTextPane() {
                 private static final long serialVersionUID = 1L;
@@ -158,11 +253,13 @@ public final class CodeMessagePane extends JTextPane {
                 }
             };
             codePane.setEditable(false);
-            codePane.setBackground(CODE_BG);
-            codePane.setForeground(DarkTheme.TEXT_PRIMARY);
+            codePane.setBackground(p.codeBg);
+            codePane.setForeground(p.codeText);
             codePane.setFont(DarkTheme.MONO_FONT);
-            codePane.setCaretColor(DarkTheme.TEXT_PRIMARY);
-            codePane.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
+            codePane.setCaretColor(p.codeText);
+            codePane.setSelectionColor(p.primaryStart);
+            codePane.setSelectedTextColor(p.selectionForeground());
+            codePane.setBorder(BorderFactory.createEmptyBorder(8, 10, 8, 10));
 
             List<SyntaxTokenizer.Token> tokens = SyntaxTokenizer.tokenize(code, language);
             List<List<SyntaxTokenizer.Token>> lines = SyntaxTokenizer.splitLines(tokens);
@@ -195,9 +292,38 @@ public final class CodeMessagePane extends JTextPane {
 
             this.codeScroll = new JScrollPane(codePane);
             codeScroll.setBorder(BorderFactory.createEmptyBorder());
-            codeScroll.setBackground(CODE_BG);
-            codeScroll.getViewport().setBackground(CODE_BG);
+            codeScroll.setBackground(p.codeBg);
+            codeScroll.getViewport().setBackground(p.codeBg);
+            ModernUi.styleScrollBar(codeScroll.getVerticalScrollBar());
+            ModernUi.styleScrollBar(codeScroll.getHorizontalScrollBar());
             add(codeScroll, BorderLayout.CENTER);
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            ThemePalette p = ThemeManager.current();
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                RoundRectangle2D.Float rect = new RoundRectangle2D.Float(0.5f, 0.5f, w - 1f, h - 1f, 10, 10);
+                g2.setColor(p.codeBg);
+                g2.fill(rect);
+                g2.setStroke(new BasicStroke(1f));
+                if (p.ambientStyle == ThemePalette.AmbientStyle.SUNSET_CORAL) {
+                    g2.setPaint(new GradientPaint(0, 0, ModernUi.withAlpha(p.primaryStart, 130),
+                            w, h, ModernUi.withAlpha(p.accentHighlight, 130)));
+                } else {
+                    g2.setColor(p.codeBorder);
+                }
+                g2.draw(rect);
+            } finally {
+                g2.dispose();
+            }
         }
 
         public CodeDetector.Language getLanguage() {
@@ -217,25 +343,217 @@ public final class CodeMessagePane extends JTextPane {
         }
 
         void updateWidth(int availableWidth) {
-            int targetWidth = Math.max(320, availableWidth);
+            int targetWidth = Math.max(260, availableWidth);
             FontMetrics fm = codePane.getFontMetrics(DarkTheme.MONO_FONT);
             int lineHeight = Math.max(16, fm.getHeight());
             int visibleLines = Math.min(lineCount, MAX_VISIBLE_CODE_LINES);
-            int bodyHeight = visibleLines * lineHeight + 16;
+            int bodyHeight = visibleLines * lineHeight + 20;
             if (codePane.getPreferredSize().width > targetWidth - 8) {
                 bodyHeight += 14;
             }
-            Dimension dim = new Dimension(targetWidth, headerHeight + bodyHeight + 2);
+            Dimension dim = new Dimension(targetWidth, headerHeight + bodyHeight + 6);
             setPreferredSize(dim);
             setMaximumSize(new Dimension(targetWidth, dim.height));
-            setMinimumSize(new Dimension(Math.min(320, targetWidth), dim.height));
+            setMinimumSize(new Dimension(Math.min(260, targetWidth), dim.height));
             revalidate();
+        }
+    }
+
+    /**
+     * Full-width row hosting a left-aligned (peer) or right-aligned (own) rounded message bubble
+     * with avatar badge and slide-up + fade-in entrance animation.
+     */
+    private final class MessageBubbleRow extends JPanel {
+        private static final long serialVersionUID = 1L;
+        private final ChatItem item;
+        private final JPanel bubbleCard;
+        private final List<CodeBlockPanel> embeddedCodeCards = new ArrayList<>();
+        private final List<JTextArea> embeddedTextAreas = new ArrayList<>();
+        private int lastBubbleWidth = 460;
+
+        MessageBubbleRow(ChatItem item, long nowMs) {
+            this.item = item;
+            setOpaque(false);
+            setLayout(new BorderLayout());
+            setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
+
+            String avatarName = stripYouSuffix(item.sender);
+            ModernUi.AvatarBadge avatar = new ModernUi.AvatarBadge(avatarName, 26, false, false);
+
+            this.bubbleCard = new JPanel() {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                protected void paintComponent(Graphics g) {
+                    ThemePalette p = ThemeManager.current();
+                    int w = getWidth();
+                    int h = getHeight();
+                    if (w <= 2 || h <= 2) {
+                        return;
+                    }
+                    Graphics2D g2 = (Graphics2D) g.create();
+                    try {
+                        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                        int pad = p.hasWarmDropShadow() ? 2 : 0;
+                        float cw = w - pad * 2f - 1f;
+                        float ch = h - pad * 2f - 1f;
+                        if (p.hasWarmDropShadow()) {
+                            g2.setColor(ModernUi.withAlpha(p.cardShadowColor, 18));
+                            g2.fill(new RoundRectangle2D.Float(pad, pad + 2f, cw, ch, 14, 14));
+                        }
+                        RoundRectangle2D.Float card = new RoundRectangle2D.Float(pad, pad, cw, ch, 14, 14);
+                        Color bg = item.own ? p.ownBubbleBg : p.peerBubbleBg;
+                        Color bd = item.own ? p.ownBubbleBorder : p.peerBubbleBorder;
+                        g2.setColor(p.hasAmbientOrbs() ? ModernUi.withAlpha(bg, 236) : bg);
+                        g2.fill(card);
+                        g2.setStroke(new BasicStroke(1f));
+                        g2.setColor(bd);
+                        g2.draw(card);
+                    } finally {
+                        g2.dispose();
+                    }
+                }
+            };
+            bubbleCard.setOpaque(false);
+            bubbleCard.setLayout(new BoxLayout(bubbleCard, BoxLayout.Y_AXIS));
+            bubbleCard.setBorder(BorderFactory.createEmptyBorder(9, 13, 9, 13));
+
+            ThemePalette p = ThemeManager.current();
+            JPanel metaRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 7, 0));
+            metaRow.setOpaque(false);
+            metaRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+            JLabel senderLbl = new JLabel(item.sender);
+            senderLbl.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(12.5f));
+            senderLbl.setForeground(item.own ? p.ownSenderColor : p.peerSenderColor);
+            metaRow.add(senderLbl);
+
+            JLabel timeLbl = new JLabel(TIME_FMT.format(Instant.ofEpochMilli(item.ts)));
+            timeLbl.setFont(DarkTheme.MONO_FONT.deriveFont(11f));
+            timeLbl.setForeground(p.textMuted);
+            metaRow.add(timeLbl);
+
+            if (item.ephemeralEntry != null) {
+                CountdownRingBadge badge = new CountdownRingBadge(item.ephemeralEntry, nowMs);
+                item.countdownBadge = badge;
+                metaRow.add(badge);
+            }
+
+            bubbleCard.add(metaRow);
+            bubbleCard.add(Box.createVerticalStrut(4));
+
+            List<CodeDetector.Segment> segments = CodeDetector.detect(item.resolveText());
+            for (int i = 0; i < segments.size(); i++) {
+                CodeDetector.Segment seg = segments.get(i);
+                if (seg instanceof CodeDetector.TextSegment textSeg) {
+                    String content = textSeg.content().stripTrailing();
+                    if (!content.isEmpty()) {
+                        JTextArea area = new JTextArea(content);
+                        area.setEditable(false);
+                        area.setOpaque(false);
+                        area.setLineWrap(true);
+                        area.setWrapStyleWord(true);
+                        area.setFont(DarkTheme.UI_FONT);
+                        area.setForeground(p.textPrimary);
+                        area.setSelectionColor(p.primaryStart);
+                        area.setSelectedTextColor(p.selectionForeground());
+                        area.setBorder(BorderFactory.createEmptyBorder(1, 0, 1, 0));
+                        area.setAlignmentX(Component.LEFT_ALIGNMENT);
+                        embeddedTextAreas.add(area);
+                        bubbleCard.add(area);
+                    }
+                } else if (seg instanceof CodeDetector.CodeSegment codeSeg) {
+                    if (i > 0) {
+                        bubbleCard.add(Box.createVerticalStrut(4));
+                    }
+                    CodeBlockPanel codeCard = new CodeBlockPanel(
+                            codeSeg.language(),
+                            codeSeg.code(),
+                            lineNumStyle,
+                            keywordStyle,
+                            stringStyle,
+                            commentStyle,
+                            numberStyle,
+                            plainCodeStyle,
+                            copyHandler);
+                    embeddedCodeCards.add(codeCard);
+                    codeBlocks.add(codeCard);
+                    bubbleCard.add(codeCard);
+                    if (i + 1 < segments.size()) {
+                        bubbleCard.add(Box.createVerticalStrut(4));
+                    }
+                }
+            }
+
+            JPanel alignedCluster = new JPanel(new BorderLayout(8, 0));
+            alignedCluster.setOpaque(false);
+            JPanel avatarWrap = new JPanel(new BorderLayout());
+            avatarWrap.setOpaque(false);
+            avatarWrap.add(avatar, BorderLayout.NORTH);
+            if (item.own) {
+                alignedCluster.add(bubbleCard, BorderLayout.CENTER);
+                alignedCluster.add(avatarWrap, BorderLayout.EAST);
+                add(alignedCluster, BorderLayout.EAST);
+            } else {
+                alignedCluster.add(avatarWrap, BorderLayout.WEST);
+                alignedCluster.add(bubbleCard, BorderLayout.CENTER);
+                add(alignedCluster, BorderLayout.WEST);
+            }
+
+            updateRowWidth(computeRowWidth());
+        }
+
+        void updateRowWidth(int rowWidth) {
+            int maxBubbleW = Math.max(280, (int) (rowWidth * 0.78));
+            this.lastBubbleWidth = maxBubbleW;
+            int innerW = Math.max(240, maxBubbleW - 36);
+            for (JTextArea area : embeddedTextAreas) {
+                area.setSize(new Dimension(innerW, Short.MAX_VALUE));
+                Dimension pref = area.getPreferredSize();
+                int clampedW = Math.min(innerW, Math.max(120, pref.width + 6));
+                area.setPreferredSize(new Dimension(embeddedCodeCards.isEmpty() ? clampedW : innerW, pref.height));
+                area.setMaximumSize(new Dimension(innerW, pref.height + 8));
+            }
+            for (CodeBlockPanel card : embeddedCodeCards) {
+                card.updateWidth(innerW);
+            }
+            bubbleCard.setMaximumSize(new Dimension(maxBubbleW, Integer.MAX_VALUE));
+            bubbleCard.revalidate();
+
+            Dimension clusterPref = bubbleCard.getPreferredSize();
+            int totalH = Math.max(38, clusterPref.height + 10);
+            Dimension rowDim = new Dimension(rowWidth, totalH);
+            setPreferredSize(rowDim);
+            setMaximumSize(new Dimension(rowWidth, totalH));
+            setMinimumSize(new Dimension(Math.min(300, rowWidth), totalH));
+            revalidate();
+        }
+
+        @Override
+        public void paint(Graphics g) {
+            if (item.animProgress >= 0.999f) {
+                super.paint(g);
+                return;
+            }
+            float eased = ModernUi.easeOutCubic(item.animProgress);
+            int yOffset = Math.round((1f - eased) * 12f);
+            float alpha = Math.max(0.08f, Math.min(1f, 0.12f + 0.88f * eased));
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha));
+                g2.translate(0, yOffset);
+                super.paint(g2);
+            } finally {
+                g2.dispose();
+            }
         }
     }
 
     private final List<TranscriptItem> items = new ArrayList<>();
     private final List<CodeBlockPanel> codeBlocks = new ArrayList<>();
+    private final List<MessageBubbleRow> bubbleRows = new ArrayList<>();
     private Consumer<String> copyHandler = CodeMessagePane::copyToSystemClipboard;
+    private boolean transparentBackdrop = false;
 
     private final SimpleAttributeSet timestampStyle = new SimpleAttributeSet();
     private final SimpleAttributeSet systemStyle = new SimpleAttributeSet();
@@ -249,21 +567,64 @@ public final class CodeMessagePane extends JTextPane {
     private final SimpleAttributeSet numberStyle = new SimpleAttributeSet();
     private final SimpleAttributeSet plainCodeStyle = new SimpleAttributeSet();
 
+    private final Timer entranceTimer;
+    private Runnable themeUnsub;
+
     public CodeMessagePane() {
         setEditable(false);
-        setBackground(DarkTheme.BG_PRIMARY);
-        setForeground(DarkTheme.TEXT_PRIMARY);
-        setCaretColor(DarkTheme.TEXT_PRIMARY);
-        setFont(DarkTheme.MONO_FONT);
-        setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
+        ThemePalette p = ThemeManager.current();
+        setBackground(p.canvasBg);
+        setForeground(p.textPrimary);
+        setCaretColor(p.textPrimary);
+        setFont(DarkTheme.UI_FONT);
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
         initStyles();
+
+        entranceTimer = new Timer(16, e -> stepEntranceAnimations());
+        entranceTimer.setCoalesce(true);
 
         addComponentListener(new ComponentAdapter() {
             @Override
             public void componentResized(ComponentEvent e) {
-                resizeEmbeddedCodeBlocks();
+                resizeEmbeddedComponents();
             }
         });
+    }
+
+    public void setTransparentBackdrop(boolean transparent) {
+        this.transparentBackdrop = transparent;
+        setOpaque(!transparent);
+        repaint();
+    }
+
+    @Override
+    public void addNotify() {
+        super.addNotify();
+        if (themeUnsub == null) {
+            themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
+        }
+    }
+
+    @Override
+    public void removeNotify() {
+        if (entranceTimer.isRunning()) {
+            entranceTimer.stop();
+        }
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
+        super.removeNotify();
+    }
+
+    private void applyTheme(ThemePalette p) {
+        if (!transparentBackdrop) {
+            setBackground(p.canvasBg);
+        }
+        setForeground(p.textPrimary);
+        setCaretColor(p.textPrimary);
+        initStyles();
+        rebuildDocument(System.currentTimeMillis());
     }
 
     @Override
@@ -284,8 +645,12 @@ public final class CodeMessagePane extends JTextPane {
     }
 
     public void clearTranscript() {
+        if (entranceTimer.isRunning()) {
+            entranceTimer.stop();
+        }
         items.clear();
         codeBlocks.clear();
+        bubbleRows.clear();
         setText("");
     }
 
@@ -310,9 +675,13 @@ public final class CodeMessagePane extends JTextPane {
     }
 
     public void appendChatMessage(long ts, String sender, boolean own, String text) {
-        ChatItem item = new ChatItem(ts, sender, own, text == null ? "" : text, null);
+        boolean animate = isShowing();
+        ChatItem item = new ChatItem(ts, sender, own, text == null ? "" : text, null, animate);
         items.add(item);
         renderItem(item, System.currentTimeMillis());
+        if (animate && !entranceTimer.isRunning()) {
+            entranceTimer.start();
+        }
         scrollToBottom();
     }
 
@@ -322,16 +691,22 @@ public final class CodeMessagePane extends JTextPane {
             return;
         }
         String label = entry.own() ? entry.from() + " (you)" : entry.from();
-        ChatItem item = new ChatItem(entry.ts(), label, entry.own(), null, entry);
+        boolean animate = isShowing();
+        ChatItem item = new ChatItem(entry.ts(), label, entry.own(), null, entry, animate);
         items.add(item);
         renderItem(item, nowMs);
+        if (animate && !entranceTimer.isRunning()) {
+            entranceTimer.start();
+        }
         scrollToBottom();
     }
 
     public void updateEphemeralCountdowns(long nowMs) {
         for (TranscriptItem item : items) {
-            if (item instanceof ChatItem chat && chat.ephemeralEntry != null && chat.countdownLabel != null) {
-                chat.countdownLabel.setText(formatCountdownBadge(chat.ephemeralEntry, nowMs));
+            if (item instanceof ChatItem chat
+                    && chat.ephemeralEntry != null
+                    && chat.countdownBadge != null) {
+                chat.countdownBadge.update(chat.ephemeralEntry, nowMs);
             }
         }
     }
@@ -359,10 +734,41 @@ public final class CodeMessagePane extends JTextPane {
         return removed;
     }
 
+    private void stepEntranceAnimations() {
+        if (!isShowing()) {
+            for (TranscriptItem raw : items) {
+                if (raw instanceof ChatItem chat) {
+                    chat.animProgress = 1f;
+                }
+            }
+            entranceTimer.stop();
+            return;
+        }
+        boolean anyActive = false;
+        for (TranscriptItem raw : items) {
+            if (raw instanceof ChatItem chat && chat.animProgress < 1f) {
+                chat.animProgress = Math.min(1f, chat.animProgress + 0.11f);
+                if (chat.rowComponent != null) {
+                    chat.rowComponent.repaint();
+                }
+                if (chat.animProgress < 1f) {
+                    anyActive = true;
+                }
+            }
+        }
+        if (!anyActive) {
+            entranceTimer.stop();
+        }
+    }
+
     private void rebuildDocument(long nowMs) {
         codeBlocks.clear();
+        bubbleRows.clear();
         setText("");
         for (TranscriptItem item : items) {
+            if (item instanceof ChatItem chat) {
+                chat.animProgress = 1f;
+            }
             renderItem(item, nowMs);
         }
         revalidate();
@@ -379,56 +785,11 @@ public final class CodeMessagePane extends JTextPane {
                 return;
             }
             if (rawItem instanceof ChatItem chat) {
-                String time = TIME_FMT.format(Instant.ofEpochMilli(chat.ts));
-                doc.insertString(doc.getLength(), "[" + time + "] ", timestampStyle);
-                doc.insertString(
-                        doc.getLength(),
-                        chat.sender,
-                        chat.own ? ownSenderStyle : peerSenderStyle);
-                if (chat.ephemeralEntry != null) {
-                    doc.insertString(doc.getLength(), " ", bodyTextStyle);
-                    JLabel badge = createCountdownLabel(chat.ephemeralEntry, nowMs);
-                    chat.countdownLabel = badge;
-                    insertInlineComponent(doc, badge);
-                }
-                doc.insertString(doc.getLength(), ": ", bodyTextStyle);
-
-                List<CodeDetector.Segment> segments = CodeDetector.detect(chat.resolveText());
-                if (segments.isEmpty()) {
-                    doc.insertString(doc.getLength(), "\n", bodyTextStyle);
-                    return;
-                }
-
-                boolean startsWithCode = segments.get(0) instanceof CodeDetector.CodeSegment;
-                if (startsWithCode) {
-                    doc.insertString(doc.getLength(), "\n", bodyTextStyle);
-                }
-
-                for (int i = 0; i < segments.size(); i++) {
-                    CodeDetector.Segment seg = segments.get(i);
-                    if (seg instanceof CodeDetector.TextSegment textSeg) {
-                        doc.insertString(doc.getLength(), textSeg.content(), bodyTextStyle);
-                        boolean hasMore = i + 1 < segments.size();
-                        if (hasMore || !textSeg.content().endsWith("\n")) {
-                            doc.insertString(doc.getLength(), "\n", bodyTextStyle);
-                        }
-                    } else if (seg instanceof CodeDetector.CodeSegment codeSeg) {
-                        CodeBlockPanel card = new CodeBlockPanel(
-                                codeSeg.language(),
-                                codeSeg.code(),
-                                lineNumStyle,
-                                keywordStyle,
-                                stringStyle,
-                                commentStyle,
-                                numberStyle,
-                                plainCodeStyle,
-                                copyHandler);
-                        card.updateWidth(computeCardWidth());
-                        codeBlocks.add(card);
-                        insertInlineComponent(doc, card);
-                        doc.insertString(doc.getLength(), "\n", bodyTextStyle);
-                    }
-                }
+                MessageBubbleRow row = new MessageBubbleRow(chat, nowMs);
+                chat.rowComponent = row;
+                bubbleRows.add(row);
+                insertInlineComponent(doc, row);
+                doc.insertString(doc.getLength(), "\n", bodyTextStyle);
             }
         } catch (BadLocationException ignored) {
             // Appending at doc.getLength() cannot throw BadLocationException.
@@ -442,38 +803,24 @@ public final class CodeMessagePane extends JTextPane {
         doc.insertString(doc.getLength(), " ", attrs);
     }
 
-    private JLabel createCountdownLabel(
-            EphemeralMessageManager.EphemeralEntry entry, long nowMs) {
-        JLabel badge = new JLabel(formatCountdownBadge(entry, nowMs));
-        badge.setOpaque(true);
-        badge.setBackground(DarkTheme.WARNING_BG);
-        badge.setForeground(DarkTheme.WARNING_FG);
-        badge.setFont(DarkTheme.UI_FONT_BOLD);
-        badge.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.WARNING_FG, 1),
-                BorderFactory.createEmptyBorder(1, 5, 1, 5)));
-        badge.setAlignmentY(0.78f);
-        return badge;
-    }
-
     private static String formatCountdownBadge(
             EphemeralMessageManager.EphemeralEntry entry, long nowMs) {
         return "Self-destructs in "
                 + EphemeralMessageManager.formatCountdown(entry.expiresAt(), nowMs);
     }
 
-    private int computeCardWidth() {
+    private int computeRowWidth() {
         int width = getWidth();
         if (width <= 0) {
-            return 520;
+            return 560;
         }
-        return Math.max(320, width - 36);
+        return Math.max(320, width - 26);
     }
 
-    private void resizeEmbeddedCodeBlocks() {
-        int width = computeCardWidth();
-        for (CodeBlockPanel panel : codeBlocks) {
-            panel.updateWidth(width);
+    private void resizeEmbeddedComponents() {
+        int width = computeRowWidth();
+        for (MessageBubbleRow row : bubbleRows) {
+            row.updateRowWidth(width);
         }
     }
 
@@ -485,54 +832,66 @@ public final class CodeMessagePane extends JTextPane {
     }
 
     private void initStyles() {
+        ThemePalette p = ThemeManager.current();
+
         StyleConstants.setFontFamily(timestampStyle, DarkTheme.MONO_FONT.getFamily());
-        StyleConstants.setFontSize(timestampStyle, 12);
-        StyleConstants.setForeground(timestampStyle, DarkTheme.TEXT_MUTED);
+        StyleConstants.setFontSize(timestampStyle, 11);
+        StyleConstants.setForeground(timestampStyle, p.textMuted);
 
         StyleConstants.setFontFamily(systemStyle, DarkTheme.UI_FONT.getFamily());
         StyleConstants.setFontSize(systemStyle, 12);
         StyleConstants.setItalic(systemStyle, true);
-        StyleConstants.setForeground(systemStyle, DarkTheme.TEXT_MUTED);
+        StyleConstants.setForeground(systemStyle, p.textMuted);
 
         StyleConstants.setFontFamily(ownSenderStyle, DarkTheme.UI_FONT_BOLD.getFamily());
         StyleConstants.setFontSize(ownSenderStyle, 13);
         StyleConstants.setBold(ownSenderStyle, true);
-        StyleConstants.setForeground(ownSenderStyle, DarkTheme.SUCCESS_FG);
+        StyleConstants.setForeground(ownSenderStyle, p.ownSenderColor);
 
         StyleConstants.setFontFamily(peerSenderStyle, DarkTheme.UI_FONT_BOLD.getFamily());
         StyleConstants.setFontSize(peerSenderStyle, 13);
         StyleConstants.setBold(peerSenderStyle, true);
-        StyleConstants.setForeground(peerSenderStyle, DarkTheme.ACCENT);
+        StyleConstants.setForeground(peerSenderStyle, p.peerSenderColor);
 
         StyleConstants.setFontFamily(bodyTextStyle, DarkTheme.UI_FONT.getFamily());
         StyleConstants.setFontSize(bodyTextStyle, 13);
-        StyleConstants.setForeground(bodyTextStyle, DarkTheme.TEXT_PRIMARY);
+        StyleConstants.setForeground(bodyTextStyle, p.textPrimary);
 
         StyleConstants.setFontFamily(lineNumStyle, DarkTheme.MONO_FONT.getFamily());
         StyleConstants.setFontSize(lineNumStyle, 13);
-        StyleConstants.setForeground(lineNumStyle, DarkTheme.TEXT_MUTED);
+        StyleConstants.setForeground(lineNumStyle, p.codeLineNum);
 
         StyleConstants.setFontFamily(keywordStyle, DarkTheme.MONO_FONT.getFamily());
         StyleConstants.setFontSize(keywordStyle, 13);
         StyleConstants.setBold(keywordStyle, true);
-        StyleConstants.setForeground(keywordStyle, TOK_KEYWORD_FG);
+        StyleConstants.setForeground(keywordStyle, p.tokKeyword);
 
         StyleConstants.setFontFamily(stringStyle, DarkTheme.MONO_FONT.getFamily());
         StyleConstants.setFontSize(stringStyle, 13);
-        StyleConstants.setForeground(stringStyle, TOK_STRING_FG);
+        StyleConstants.setForeground(stringStyle, p.tokString);
 
         StyleConstants.setFontFamily(commentStyle, DarkTheme.MONO_FONT.getFamily());
         StyleConstants.setFontSize(commentStyle, 13);
         StyleConstants.setItalic(commentStyle, true);
-        StyleConstants.setForeground(commentStyle, TOK_COMMENT_FG);
+        StyleConstants.setForeground(commentStyle, p.tokComment);
 
         StyleConstants.setFontFamily(numberStyle, DarkTheme.MONO_FONT.getFamily());
         StyleConstants.setFontSize(numberStyle, 13);
-        StyleConstants.setForeground(numberStyle, TOK_NUMBER_FG);
+        StyleConstants.setForeground(numberStyle, p.tokNumber);
 
         StyleConstants.setFontFamily(plainCodeStyle, DarkTheme.MONO_FONT.getFamily());
         StyleConstants.setFontSize(plainCodeStyle, 13);
-        StyleConstants.setForeground(plainCodeStyle, DarkTheme.TEXT_PRIMARY);
+        StyleConstants.setForeground(plainCodeStyle, p.codeText);
+    }
+
+    private static String stripYouSuffix(String sender) {
+        if (sender == null) {
+            return "?";
+        }
+        if (sender.endsWith(" (you)")) {
+            return sender.substring(0, sender.length() - " (you)".length());
+        }
+        return sender;
     }
 
     private static void copyToSystemClipboard(String text) {

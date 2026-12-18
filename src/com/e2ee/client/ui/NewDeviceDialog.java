@@ -4,7 +4,6 @@ import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JDialog;
 import javax.swing.JFrame;
-import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JTextArea;
 import java.awt.BorderLayout;
@@ -13,8 +12,7 @@ import java.awt.FlowLayout;
 
 /**
  * Confirmation dialog shown when logging into an existing account on a device without local keys
- * (or when server keys differ from local keys). New keys are created/replaced ONLY after explicit
- * user confirmation.
+ * (or when server keys differ from local keys).
  */
 public final class NewDeviceDialog extends JDialog {
 
@@ -26,14 +24,28 @@ public final class NewDeviceDialog extends JDialog {
     }
 
     private boolean confirmed;
+    private JPanel rootPanel;
+    private JTextArea bodyArea;
+    private Runnable themeUnsub;
 
     private NewDeviceDialog(JFrame owner, String username, Mode mode) {
         super(owner, mode == Mode.NEW_DEVICE ? "New Device Key Setup" : "Account Keys Differ", true);
-        setMinimumSize(new Dimension(480, 230));
+        setMinimumSize(new Dimension(500, 250));
         setResizable(false);
         buildUi(username, mode);
+        applyTheme(ThemeManager.current());
+        themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
         pack();
         setLocationRelativeTo(owner);
+    }
+
+    @Override
+    public void dispose() {
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
+        super.dispose();
     }
 
     public static boolean prompt(JFrame owner, String username, Mode mode) {
@@ -43,21 +55,21 @@ public final class NewDeviceDialog extends JDialog {
     }
 
     private void buildUi(String username, Mode mode) {
-        JPanel root = new JPanel(new BorderLayout(10, 10));
-        root.setBackground(DarkTheme.BG_PANEL);
-        root.setBorder(BorderFactory.createEmptyBorder(14, 16, 14, 16));
+        rootPanel = new JPanel(new BorderLayout(10, 12));
+        rootPanel.setBorder(BorderFactory.createEmptyBorder(16, 18, 16, 18));
 
-        JLabel header = new JLabel(mode == Mode.NEW_DEVICE
-                ? "New Device Detected for @" + username
-                : "Server Keys Differ for @" + username);
-        header.setOpaque(true);
-        header.setBackground(DarkTheme.WARNING_BG);
-        header.setForeground(DarkTheme.WARNING_FG);
+        ModernUi.PillBadge header = new ModernUi.PillBadge(
+                mode == Mode.NEW_DEVICE
+                        ? "New Device Detected for @" + username
+                        : "Server Keys Differ for @" + username,
+                ModernUi.PillBadge.Tone.WARNING,
+                true);
         header.setFont(DarkTheme.UI_FONT_BOLD);
-        header.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.WARNING_FG, 1),
-                BorderFactory.createEmptyBorder(8, 10, 8, 10)));
-        root.add(header, BorderLayout.NORTH);
+        rootPanel.add(header, BorderLayout.NORTH);
+
+        ModernUi.ModernCardPanel card = new ModernUi.ModernCardPanel(14, true);
+        card.setLayout(new BorderLayout());
+        card.setBorder(BorderFactory.createEmptyBorder(14, 16, 14, 16));
 
         String message = mode == Mode.NEW_DEVICE
                 ? "This device has no local identity keys for '" + username + "'.\n\n"
@@ -68,21 +80,21 @@ public final class NewDeviceDialog extends JDialog {
                         + "device's local vault keys (another device may have replaced them).\n\n"
                         + "Do you want to update the server directory with this device's keys?";
 
-        JTextArea body = new JTextArea(message);
-        body.setEditable(false);
-        body.setLineWrap(true);
-        body.setWrapStyleWord(true);
-        body.setFocusable(false);
-        body.setBackground(DarkTheme.BG_PANEL);
-        body.setForeground(DarkTheme.TEXT_PRIMARY);
-        body.setFont(DarkTheme.UI_FONT);
-        root.add(body, BorderLayout.CENTER);
+        bodyArea = new JTextArea(message);
+        bodyArea.setEditable(false);
+        bodyArea.setLineWrap(true);
+        bodyArea.setWrapStyleWord(true);
+        bodyArea.setFocusable(false);
+        bodyArea.setOpaque(false);
+        bodyArea.setFont(DarkTheme.UI_FONT);
+        card.add(bodyArea, BorderLayout.CENTER);
+        rootPanel.add(card, BorderLayout.CENTER);
 
         JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        footer.setBackground(DarkTheme.BG_PANEL);
+        footer.setOpaque(false);
 
         JButton cancelBtn = new JButton("Log Out / Cancel");
-        DarkTheme.styleButton(cancelBtn, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(cancelBtn, DarkTheme.ButtonStyle.SECONDARY);
         cancelBtn.addActionListener(e -> {
             confirmed = false;
             dispose();
@@ -91,7 +103,7 @@ public final class NewDeviceDialog extends JDialog {
         JButton confirmBtn = new JButton(mode == Mode.NEW_DEVICE
                 ? "Create New Keys & Continue"
                 : "Use This Device's Keys");
-        DarkTheme.styleButton(confirmBtn, DarkTheme.ButtonStyle.PRIMARY);
+        ModernUi.styleButton(confirmBtn, DarkTheme.ButtonStyle.PRIMARY);
         confirmBtn.addActionListener(e -> {
             confirmed = true;
             dispose();
@@ -99,7 +111,17 @@ public final class NewDeviceDialog extends JDialog {
 
         footer.add(cancelBtn);
         footer.add(confirmBtn);
-        root.add(footer, BorderLayout.SOUTH);
-        setContentPane(root);
+        rootPanel.add(footer, BorderLayout.SOUTH);
+        setContentPane(rootPanel);
+    }
+
+    private void applyTheme(ThemePalette p) {
+        if (rootPanel != null) {
+            rootPanel.setBackground(p.canvasBg);
+        }
+        if (bodyArea != null) {
+            bodyArea.setForeground(p.textPrimary);
+        }
+        repaint();
     }
 }

@@ -33,10 +33,6 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Direct P2P LAN discovery &amp; manual Connect-to-IP dialog (Spec 4.3).
- *
- * <p>Displays UDP multicast peers discovered on {@code 230.0.0.1:45678}, provides a manual
- * host:port fallback when campus/corporate Wi-Fi blocks multicast, and manages active direct TCP
- * peer connections.
  */
 public final class P2PConnectDialog extends JDialog
         implements LanDiscovery.Listener, P2PPeerTransport.Listener {
@@ -70,6 +66,18 @@ public final class P2PConnectDialog extends JDialog
     private final JButton disconnectBtn = new JButton("Disconnect");
     private final JLabel statusLabel = new JLabel(" ");
 
+    private JPanel rootPanel;
+    private JLabel discoveredHeaderTitle;
+    private JLabel manualTitle;
+    private JLabel ipLbl;
+    private JLabel portLbl;
+    private JLabel connectedHeaderTitle;
+    private JScrollPane discoveredScroll;
+    private JScrollPane connectedScroll;
+    private boolean discoveryMulticastActive;
+    private boolean lastStatusError;
+    private Runnable themeUnsub;
+
     public P2PConnectDialog(
             JFrame owner,
             P2PPeerTransport transport,
@@ -80,8 +88,10 @@ public final class P2PConnectDialog extends JDialog
         this.discovery = discovery;
         this.actions = actions;
 
-        setMinimumSize(new Dimension(620, 540));
+        setMinimumSize(new Dimension(650, 560));
         buildUi();
+        applyTheme(ThemeManager.current());
+        themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
         refreshLocalInfo();
         refreshLists();
 
@@ -96,111 +106,96 @@ public final class P2PConnectDialog extends JDialog
     }
 
     private void buildUi() {
-        JPanel root = new JPanel(new BorderLayout(10, 10));
-        root.setBackground(DarkTheme.BG_PANEL);
-        root.setBorder(BorderFactory.createEmptyBorder(12, 14, 12, 14));
+        rootPanel = new JPanel(new BorderLayout(10, 10));
+        rootPanel.setBorder(BorderFactory.createEmptyBorder(14, 16, 14, 16));
 
-        // Top: Local listening endpoint + multicast status.
-        JPanel infoCard = new JPanel(new BorderLayout(8, 6));
-        infoCard.setBackground(DarkTheme.BG_SURFACE);
-        infoCard.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(8, 10, 8, 10)));
+        ModernUi.ModernCardPanel infoCard = new ModernUi.ModernCardPanel(12, true);
+        infoCard.setLayout(new BorderLayout(8, 6));
+        infoCard.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
 
         JPanel endpointRow = new JPanel(new BorderLayout(8, 0));
         endpointRow.setOpaque(false);
         localEndpointLabel.setFont(DarkTheme.UI_FONT_BOLD);
-        localEndpointLabel.setForeground(DarkTheme.TEXT_PRIMARY);
         JButton copyBtn = new JButton("Copy IP:Port");
-        DarkTheme.styleButton(copyBtn, DarkTheme.ButtonStyle.SECONDARY, new Insets(3, 10, 3, 10));
+        ModernUi.styleButton(copyBtn, DarkTheme.ButtonStyle.SECONDARY, new Insets(3, 10, 3, 10), 8);
         copyBtn.addActionListener(e -> copyPrimaryEndpoint());
         endpointRow.add(localEndpointLabel, BorderLayout.CENTER);
         endpointRow.add(copyBtn, BorderLayout.EAST);
 
         discoveryStatusLabel.setFont(DarkTheme.UI_FONT);
-        discoveryStatusLabel.setForeground(DarkTheme.ACCENT);
 
         infoCard.add(endpointRow, BorderLayout.NORTH);
         infoCard.add(discoveryStatusLabel, BorderLayout.SOUTH);
-        root.add(infoCard, BorderLayout.NORTH);
+        rootPanel.add(infoCard, BorderLayout.NORTH);
 
-        // Center: Discovered LAN peers + Manual Connect-to-IP + Active P2P connections.
         JPanel center = new JPanel(new GridBagLayout());
-        center.setBackground(DarkTheme.BG_PANEL);
+        center.setOpaque(false);
         GridBagConstraints gbc = new GridBagConstraints();
         gbc.gridx = 0;
         gbc.weightx = 1.0;
         gbc.fill = GridBagConstraints.BOTH;
 
-        // 1. Discovered LAN peers.
         gbc.gridy = 0;
         gbc.weighty = 0.48;
         gbc.insets = new Insets(0, 0, 8, 0);
         center.add(buildDiscoveredSection(), gbc);
 
-        // 2. Manual Connect to IP fallback.
         gbc.gridy = 1;
         gbc.weighty = 0.0;
         gbc.fill = GridBagConstraints.HORIZONTAL;
         gbc.insets = new Insets(0, 0, 8, 0);
         center.add(buildManualConnectSection(), gbc);
 
-        // 3. Active P2P connections.
         gbc.gridy = 2;
         gbc.weighty = 0.42;
         gbc.fill = GridBagConstraints.BOTH;
         gbc.insets = new Insets(0, 0, 0, 0);
         center.add(buildConnectedSection(), gbc);
 
-        root.add(center, BorderLayout.CENTER);
+        rootPanel.add(center, BorderLayout.CENTER);
 
-        // Footer: status + Close button.
         JPanel footer = new JPanel(new BorderLayout(8, 0));
-        footer.setBackground(DarkTheme.BG_PANEL);
-        statusLabel.setForeground(DarkTheme.TEXT_MUTED);
+        footer.setOpaque(false);
         statusLabel.setFont(DarkTheme.UI_FONT);
         JButton closeBtn = new JButton("Close");
-        DarkTheme.styleButton(closeBtn, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(closeBtn, DarkTheme.ButtonStyle.SECONDARY);
         closeBtn.addActionListener(e -> setVisible(false));
         footer.add(statusLabel, BorderLayout.CENTER);
         footer.add(closeBtn, BorderLayout.EAST);
-        root.add(footer, BorderLayout.SOUTH);
+        rootPanel.add(footer, BorderLayout.SOUTH);
 
-        setContentPane(root);
+        setContentPane(rootPanel);
     }
 
     private JPanel buildDiscoveredSection() {
         JPanel panel = new JPanel(new BorderLayout(0, 6));
-        panel.setBackground(DarkTheme.BG_PANEL);
+        panel.setOpaque(false);
 
         JPanel header = new JPanel(new BorderLayout(6, 0));
-        header.setBackground(DarkTheme.BG_PANEL);
-        JLabel title = new JLabel("Discovered LAN Peers (UDP Multicast 230.0.0.1:45678)");
-        title.setFont(DarkTheme.UI_FONT_BOLD);
-        title.setForeground(DarkTheme.TEXT_PRIMARY);
+        header.setOpaque(false);
+        discoveredHeaderTitle = new JLabel("Discovered LAN Peers (UDP Multicast 230.0.0.1:45678)");
+        discoveredHeaderTitle.setFont(DarkTheme.UI_FONT_BOLD);
 
         JPanel btns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
-        btns.setBackground(DarkTheme.BG_PANEL);
-        DarkTheme.styleButton(announceBtn, DarkTheme.ButtonStyle.SECONDARY, new Insets(3, 10, 3, 10));
+        btns.setOpaque(false);
+        ModernUi.styleButton(announceBtn, DarkTheme.ButtonStyle.SECONDARY, new Insets(4, 10, 4, 10), 8);
         announceBtn.addActionListener(e -> {
             if (discovery != null) {
                 discovery.announceNow();
                 setStatus("Broadcast signed LAN hello announcement.", false);
             }
         });
-        DarkTheme.styleButton(
-                connectSelectedBtn, DarkTheme.ButtonStyle.PRIMARY, new Insets(3, 10, 3, 10));
+        ModernUi.styleButton(
+                connectSelectedBtn, DarkTheme.ButtonStyle.PRIMARY, new Insets(4, 10, 4, 10), 8);
         connectSelectedBtn.setEnabled(false);
         connectSelectedBtn.addActionListener(e -> connectToSelectedDiscovered());
         btns.add(announceBtn);
         btns.add(connectSelectedBtn);
 
-        header.add(title, BorderLayout.WEST);
+        header.add(discoveredHeaderTitle, BorderLayout.WEST);
         header.add(btns, BorderLayout.EAST);
         panel.add(header, BorderLayout.NORTH);
 
-        discoveredList.setBackground(DarkTheme.BG_SURFACE);
-        discoveredList.setForeground(DarkTheme.TEXT_PRIMARY);
         discoveredList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         discoveredList.setCellRenderer(new DiscoveredCellRenderer());
         discoveredList.addListSelectionListener(e -> {
@@ -216,39 +211,32 @@ public final class P2PConnectDialog extends JDialog
                 }
             }
         });
-        panel.add(new JScrollPane(discoveredList), BorderLayout.CENTER);
+        discoveredScroll = new JScrollPane(discoveredList);
+        ModernUi.styleScrollPane(discoveredScroll, true);
+        panel.add(discoveredScroll, BorderLayout.CENTER);
         return panel;
     }
 
     private JPanel buildManualConnectSection() {
-        JPanel panel = new JPanel(new BorderLayout(8, 6));
-        panel.setBackground(DarkTheme.BG_SURFACE);
-        panel.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(8, 10, 8, 10)));
+        ModernUi.ModernCardPanel panel = new ModernUi.ModernCardPanel(12, true);
+        panel.setLayout(new BorderLayout(8, 8));
+        panel.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
 
-        JLabel title = new JLabel("Manual Connect to IP (Fallback if Wi-Fi blocks multicast)");
-        title.setFont(DarkTheme.UI_FONT_BOLD);
-        title.setForeground(DarkTheme.TEXT_PRIMARY);
-        panel.add(title, BorderLayout.NORTH);
+        manualTitle = new JLabel("Manual Connect to IP (Fallback if Wi-Fi blocks multicast)");
+        manualTitle.setFont(DarkTheme.UI_FONT_BOLD);
+        panel.add(manualTitle, BorderLayout.NORTH);
 
         JPanel row = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
         row.setOpaque(false);
 
-        JLabel ipLbl = new JLabel("IP / Host:");
-        ipLbl.setForeground(DarkTheme.TEXT_PRIMARY);
-        hostField.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(4, 6, 4, 6)));
+        ipLbl = new JLabel("IP / Host:");
+        ModernUi.styleTextInput(hostField, new Insets(5, 8, 5, 8), 8);
 
-        JLabel portLbl = new JLabel("TCP Port:");
-        portLbl.setForeground(DarkTheme.TEXT_PRIMARY);
-        portField.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(4, 6, 4, 6)));
+        portLbl = new JLabel("TCP Port:");
+        ModernUi.styleTextInput(portField, new Insets(5, 8, 5, 8), 8);
         portField.addActionListener(e -> connectManual());
 
-        DarkTheme.styleButton(connectManualBtn, DarkTheme.ButtonStyle.PRIMARY);
+        ModernUi.styleButton(connectManualBtn, DarkTheme.ButtonStyle.PRIMARY);
         connectManualBtn.addActionListener(e -> connectManual());
 
         row.add(ipLbl);
@@ -262,17 +250,16 @@ public final class P2PConnectDialog extends JDialog
 
     private JPanel buildConnectedSection() {
         JPanel panel = new JPanel(new BorderLayout(0, 6));
-        panel.setBackground(DarkTheme.BG_PANEL);
+        panel.setOpaque(false);
 
         JPanel header = new JPanel(new BorderLayout(6, 0));
-        header.setBackground(DarkTheme.BG_PANEL);
-        JLabel title = new JLabel("Active Direct P2P Connections");
-        title.setFont(DarkTheme.UI_FONT_BOLD);
-        title.setForeground(DarkTheme.TEXT_PRIMARY);
+        header.setOpaque(false);
+        connectedHeaderTitle = new JLabel("Active Direct P2P Connections");
+        connectedHeaderTitle.setFont(DarkTheme.UI_FONT_BOLD);
 
         JPanel btns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
-        btns.setBackground(DarkTheme.BG_PANEL);
-        DarkTheme.styleButton(openChatBtn, DarkTheme.ButtonStyle.PRIMARY, new Insets(3, 10, 3, 10));
+        btns.setOpaque(false);
+        ModernUi.styleButton(openChatBtn, DarkTheme.ButtonStyle.PRIMARY, new Insets(4, 10, 4, 10), 8);
         openChatBtn.setEnabled(false);
         openChatBtn.addActionListener(e -> {
             P2PPeerTransport.PeerInfo selected = connectedList.getSelectedValue();
@@ -281,7 +268,7 @@ public final class P2PConnectDialog extends JDialog
                 setVisible(false);
             }
         });
-        DarkTheme.styleButton(disconnectBtn, DarkTheme.ButtonStyle.DANGER, new Insets(3, 10, 3, 10));
+        ModernUi.styleButton(disconnectBtn, DarkTheme.ButtonStyle.DANGER, new Insets(4, 10, 4, 10), 8);
         disconnectBtn.setEnabled(false);
         disconnectBtn.addActionListener(e -> {
             P2PPeerTransport.PeerInfo selected = connectedList.getSelectedValue();
@@ -292,12 +279,10 @@ public final class P2PConnectDialog extends JDialog
         btns.add(openChatBtn);
         btns.add(disconnectBtn);
 
-        header.add(title, BorderLayout.WEST);
+        header.add(connectedHeaderTitle, BorderLayout.WEST);
         header.add(btns, BorderLayout.EAST);
         panel.add(header, BorderLayout.NORTH);
 
-        connectedList.setBackground(DarkTheme.BG_SURFACE);
-        connectedList.setForeground(DarkTheme.TEXT_PRIMARY);
         connectedList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         connectedList.setCellRenderer(new ConnectedCellRenderer());
         connectedList.addListSelectionListener(e -> {
@@ -316,8 +301,49 @@ public final class P2PConnectDialog extends JDialog
                 }
             }
         });
-        panel.add(new JScrollPane(connectedList), BorderLayout.CENTER);
+        connectedScroll = new JScrollPane(connectedList);
+        ModernUi.styleScrollPane(connectedScroll, true);
+        panel.add(connectedScroll, BorderLayout.CENTER);
         return panel;
+    }
+
+    private void applyTheme(ThemePalette p) {
+        if (rootPanel != null) {
+            rootPanel.setBackground(p.canvasBg);
+        }
+        localEndpointLabel.setForeground(p.textPrimary);
+        discoveryStatusLabel.setForeground(discoveryMulticastActive ? p.verifiedFg : p.warningFg);
+        if (discoveredHeaderTitle != null) {
+            discoveredHeaderTitle.setForeground(p.textPrimary);
+        }
+        if (manualTitle != null) {
+            manualTitle.setForeground(p.textPrimary);
+        }
+        if (ipLbl != null) {
+            ipLbl.setForeground(p.textPrimary);
+        }
+        if (portLbl != null) {
+            portLbl.setForeground(p.textPrimary);
+        }
+        if (connectedHeaderTitle != null) {
+            connectedHeaderTitle.setForeground(p.textPrimary);
+        }
+        ModernUi.styleTextInput(hostField, new Insets(5, 8, 5, 8), 8);
+        ModernUi.styleTextInput(portField, new Insets(5, 8, 5, 8), 8);
+        discoveredList.setBackground(p.surfaceBg);
+        discoveredList.setForeground(p.textPrimary);
+        connectedList.setBackground(p.surfaceBg);
+        connectedList.setForeground(p.textPrimary);
+        if (discoveredScroll != null) {
+            ModernUi.styleScrollPane(discoveredScroll, true);
+            discoveredScroll.getViewport().setBackground(p.surfaceBg);
+        }
+        if (connectedScroll != null) {
+            ModernUi.styleScrollPane(connectedScroll, true);
+            connectedScroll.getViewport().setBackground(p.surfaceBg);
+        }
+        statusLabel.setForeground(lastStatusError ? p.dangerFg : p.verifiedFg);
+        repaint();
     }
 
     public void refreshLocalInfo() {
@@ -331,15 +357,17 @@ public final class P2PConnectDialog extends JDialog
         }
         localEndpointLabel.setText(sb.toString());
 
+        ThemePalette p = ThemeManager.current();
         if (discovery != null) {
-            if (discovery.isMulticastActive()) {
+            discoveryMulticastActive = discovery.isMulticastActive();
+            if (discoveryMulticastActive) {
                 discoveryStatusLabel.setText(
                         "LAN multicast discovery active on 230.0.0.1:45678");
-                discoveryStatusLabel.setForeground(DarkTheme.SUCCESS_FG);
+                discoveryStatusLabel.setForeground(p.verifiedFg);
             } else {
                 discoveryStatusLabel.setText(
                         "Multicast discovery inactive/blocked. Use Manual Connect to IP below.");
-                discoveryStatusLabel.setForeground(DarkTheme.WARNING_FG);
+                discoveryStatusLabel.setForeground(p.warningFg);
             }
         }
     }
@@ -455,8 +483,10 @@ public final class P2PConnectDialog extends JDialog
     }
 
     private void setStatus(String message, boolean error) {
+        this.lastStatusError = error;
+        ThemePalette p = ThemeManager.current();
         statusLabel.setText(message);
-        statusLabel.setForeground(error ? DarkTheme.DANGER_FG : DarkTheme.SUCCESS_FG);
+        statusLabel.setForeground(error ? p.dangerFg : p.verifiedFg);
     }
 
     @Override
@@ -467,9 +497,11 @@ public final class P2PConnectDialog extends JDialog
     @Override
     public void onDiscoveryStatus(String message, boolean multicastActive) {
         SwingUtilities.invokeLater(() -> {
+            this.discoveryMulticastActive = multicastActive;
+            ThemePalette p = ThemeManager.current();
             discoveryStatusLabel.setText(message);
             discoveryStatusLabel.setForeground(
-                    multicastActive ? DarkTheme.SUCCESS_FG : DarkTheme.WARNING_FG);
+                    multicastActive ? p.verifiedFg : p.warningFg);
         });
     }
 
@@ -488,6 +520,10 @@ public final class P2PConnectDialog extends JDialog
 
     @Override
     public void dispose() {
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
         if (discovery != null) {
             discovery.removeListener(this);
         }
@@ -505,15 +541,23 @@ public final class P2PConnectDialog extends JDialog
                 JList<?> list, Object value, int index, boolean isSelected, boolean cellHasFocus) {
             JLabel lbl = (JLabel) super.getListCellRendererComponent(
                     list, value, index, isSelected, cellHasFocus);
+            ThemePalette p = ThemeManager.current();
+            if (isSelected) {
+                lbl.setBackground(p.primaryStart);
+                lbl.setForeground(p.btnPrimaryFg);
+            } else {
+                lbl.setBackground(p.surfaceBg);
+                lbl.setForeground(p.textPrimary);
+            }
             if (value instanceof LanDiscovery.DiscoveredPeer peer) {
                 boolean connected = transport != null && transport.isPeerConnected(peer.userId());
                 lbl.setText(peer.userId() + "   [" + peer.host() + ":" + peer.tcpPort() + "]"
                         + (connected ? "   (Connected)" : ""));
                 if (!isSelected) {
-                    lbl.setForeground(connected ? DarkTheme.SUCCESS_FG : DarkTheme.TEXT_PRIMARY);
+                    lbl.setForeground(connected ? p.verifiedFg : p.textPrimary);
                 }
             }
-            lbl.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
+            lbl.setBorder(BorderFactory.createEmptyBorder(5, 10, 5, 10));
             return lbl;
         }
     }
@@ -526,14 +570,19 @@ public final class P2PConnectDialog extends JDialog
                 JList<?> list, Object value, int index, boolean isSelected, boolean cellHasFocus) {
             JLabel lbl = (JLabel) super.getListCellRendererComponent(
                     list, value, index, isSelected, cellHasFocus);
+            ThemePalette p = ThemeManager.current();
+            if (isSelected) {
+                lbl.setBackground(p.primaryStart);
+                lbl.setForeground(p.btnPrimaryFg);
+            } else {
+                lbl.setBackground(p.surfaceBg);
+                lbl.setForeground(p.verifiedFg);
+            }
             if (value instanceof P2PPeerTransport.PeerInfo peer) {
                 lbl.setText(peer.userId() + "   —   " + peer.remoteHost() + ":" + peer.remotePort()
                         + "   [Direct P2P]");
-                if (!isSelected) {
-                    lbl.setForeground(DarkTheme.SUCCESS_FG);
-                }
             }
-            lbl.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
+            lbl.setBorder(BorderFactory.createEmptyBorder(5, 10, 5, 10));
             return lbl;
         }
     }

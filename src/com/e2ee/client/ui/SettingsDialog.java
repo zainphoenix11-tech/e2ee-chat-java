@@ -4,6 +4,8 @@ import com.e2ee.client.store.AccountStorage;
 import com.e2ee.client.store.AuthCrypto;
 
 import javax.swing.BorderFactory;
+import javax.swing.Box;
+import javax.swing.BoxLayout;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
@@ -20,11 +22,14 @@ import java.awt.FlowLayout;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 /**
- * Account and privacy settings dialog:
+ * Account, appearance, and privacy settings dialog:
  * <ul>
+ *   <li>Live 4-theme selector (persisted locally to {@code ui-theme.properties}).</li>
  *   <li>Traffic padding toggle (fixed 8192-byte envelopes, splitting, and idle dummy traffic).</li>
  *   <li>Local duress (panic wipe) password configuration against the encrypted vault.</li>
  * </ul>
@@ -61,6 +66,11 @@ public final class SettingsDialog extends JDialog {
     private final TrafficSettingsSaver trafficSaver;
     private final boolean duressAvailable;
 
+    private final ModernUi.ThemeSelector themeSelector = new ModernUi.ThemeSelector(false);
+    private JLabel themeTitle;
+    private JLabel themeLabel;
+    private JLabel themeHint;
+
     private final JCheckBox paddingCheckBox =
             new JCheckBox("Pad all envelopes to 8192 bytes (split larger payloads)");
     private final JCheckBox dummyCheckBox =
@@ -68,6 +78,9 @@ public final class SettingsDialog extends JDialog {
     private final JComboBox<IntervalChoice> intervalCombo = new JComboBox<>(INTERVAL_CHOICES);
     private final JButton applyTrafficButton = new JButton("Apply Traffic Settings");
     private final JLabel trafficStatusLabel = new JLabel(" ");
+    private JLabel trafficTitle;
+    private JLabel intervalLabel;
+    private JLabel trafficHint;
 
     private final JPasswordField currentPasswordField = new JPasswordField(20);
     private final JPasswordField duressPasswordField = new JPasswordField(20);
@@ -75,6 +88,11 @@ public final class SettingsDialog extends JDialog {
     private final JLabel statusLabel = new JLabel(" ");
     private final JButton saveButton = new JButton("Save Duress Password");
     private final JButton closeButton = new JButton("Close");
+    private JLabel duressTitle;
+    private JTextArea duressInfoArea;
+    private final List<JLabel> duressRowLabels = new ArrayList<>();
+    private JPanel rootPanel;
+    private Runnable themeUnsub;
 
     public SettingsDialog(JFrame owner, String username, AccountStorage accountStorage) {
         this(
@@ -119,11 +137,22 @@ public final class SettingsDialog extends JDialog {
         dummyCheckBox.setSelected(initial.dummyEnabled());
         selectInterval(initial.dummyIntervalMs());
 
-        setMinimumSize(new Dimension(540, 480));
+        setMinimumSize(new Dimension(580, 585));
         setResizable(false);
         buildUi();
+        applyTheme(ThemeManager.current());
+        themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
         pack();
         setLocationRelativeTo(owner);
+    }
+
+    @Override
+    public void dispose() {
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
+        super.dispose();
     }
 
     private void selectInterval(long intervalMs) {
@@ -140,40 +169,80 @@ public final class SettingsDialog extends JDialog {
     }
 
     private void buildUi() {
-        JPanel root = new JPanel(new BorderLayout(10, 10));
-        root.setBackground(DarkTheme.BG_PANEL);
-        root.setBorder(BorderFactory.createEmptyBorder(14, 16, 14, 16));
+        rootPanel = new JPanel(new BorderLayout(10, 12));
+        rootPanel.setBorder(BorderFactory.createEmptyBorder(16, 18, 16, 18));
 
-        JPanel sections = new JPanel(new BorderLayout(0, 12));
-        sections.setBackground(DarkTheme.BG_PANEL);
-        sections.add(buildTrafficSection(), BorderLayout.NORTH);
-        sections.add(buildDuressSection(), BorderLayout.CENTER);
-        root.add(sections, BorderLayout.CENTER);
+        JPanel sections = new JPanel();
+        sections.setLayout(new BoxLayout(sections, BoxLayout.Y_AXIS));
+        sections.setOpaque(false);
+        sections.add(buildAppearanceSection());
+        sections.add(Box.createVerticalStrut(10));
+        sections.add(buildTrafficSection());
+        sections.add(Box.createVerticalStrut(10));
+        sections.add(buildDuressSection());
+        rootPanel.add(sections, BorderLayout.CENTER);
 
         JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        footer.setBackground(DarkTheme.BG_PANEL);
-        DarkTheme.styleButton(closeButton, DarkTheme.ButtonStyle.SECONDARY);
+        footer.setOpaque(false);
+        ModernUi.styleButton(closeButton, DarkTheme.ButtonStyle.SECONDARY);
         closeButton.addActionListener(e -> dispose());
         footer.add(closeButton);
-        root.add(footer, BorderLayout.SOUTH);
+        rootPanel.add(footer, BorderLayout.SOUTH);
 
-        setContentPane(root);
+        setContentPane(rootPanel);
+    }
+
+    private JPanel buildAppearanceSection() {
+        ModernUi.ModernCardPanel panel = new ModernUi.ModernCardPanel(14, true);
+        panel.setLayout(new BorderLayout(8, 8));
+        panel.setBorder(BorderFactory.createEmptyBorder(12, 14, 12, 14));
+
+        themeTitle = new JLabel("Appearance & Live Theme");
+        themeTitle.setFont(DarkTheme.UI_FONT_BOLD);
+        panel.add(themeTitle, BorderLayout.NORTH);
+
+        JPanel body = new JPanel(new GridBagLayout());
+        body.setOpaque(false);
+        GridBagConstraints gbc = new GridBagConstraints();
+        gbc.insets = new Insets(2, 0, 2, 0);
+        gbc.fill = GridBagConstraints.HORIZONTAL;
+
+        gbc.gridx = 0;
+        gbc.gridy = 0;
+        gbc.weightx = 0;
+        themeLabel = new JLabel("Color theme:");
+        themeLabel.setFont(DarkTheme.UI_FONT);
+        body.add(themeLabel, gbc);
+
+        gbc.gridx = 1;
+        gbc.weightx = 1.0;
+        gbc.insets = new Insets(2, 10, 2, 0);
+        body.add(themeSelector, gbc);
+
+        gbc.gridx = 0;
+        gbc.gridy = 1;
+        gbc.gridwidth = 2;
+        gbc.insets = new Insets(4, 0, 0, 0);
+        themeHint = new JLabel(
+                "Switches all open windows, bubbles, code highlighting, and scrollbars immediately.");
+        themeHint.setFont(DarkTheme.UI_FONT.deriveFont(11.5f));
+        body.add(themeHint, gbc);
+
+        panel.add(body, BorderLayout.CENTER);
+        return panel;
     }
 
     private JPanel buildTrafficSection() {
-        JPanel panel = new JPanel(new BorderLayout(8, 8));
-        panel.setBackground(DarkTheme.BG_SURFACE);
-        panel.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(10, 12, 10, 12)));
+        ModernUi.ModernCardPanel panel = new ModernUi.ModernCardPanel(14, true);
+        panel.setLayout(new BorderLayout(8, 8));
+        panel.setBorder(BorderFactory.createEmptyBorder(12, 14, 12, 14));
 
-        JLabel title = new JLabel("Traffic Padding (Anti-Metadata Analysis)");
-        title.setForeground(DarkTheme.ACCENT);
-        title.setFont(DarkTheme.UI_FONT_BOLD);
-        panel.add(title, BorderLayout.NORTH);
+        trafficTitle = new JLabel("Traffic Padding (Anti-Metadata Analysis)");
+        trafficTitle.setFont(DarkTheme.UI_FONT_BOLD);
+        panel.add(trafficTitle, BorderLayout.NORTH);
 
         JPanel body = new JPanel(new GridBagLayout());
-        body.setBackground(DarkTheme.BG_SURFACE);
+        body.setOpaque(false);
         GridBagConstraints gbc = new GridBagConstraints();
         gbc.gridx = 0;
         gbc.gridwidth = 2;
@@ -182,8 +251,8 @@ public final class SettingsDialog extends JDialog {
         gbc.fill = GridBagConstraints.HORIZONTAL;
         gbc.insets = new Insets(3, 0, 3, 0);
 
-        DarkTheme.styleCheckBox(paddingCheckBox, DarkTheme.BG_SURFACE);
-        DarkTheme.styleCheckBox(dummyCheckBox, DarkTheme.BG_SURFACE);
+        ModernUi.styleCheckBox(paddingCheckBox, null);
+        ModernUi.styleCheckBox(dummyCheckBox, null);
 
         gbc.gridy = 0;
         body.add(paddingCheckBox, gbc);
@@ -194,36 +263,30 @@ public final class SettingsDialog extends JDialog {
         gbc.gridy = 2;
         gbc.gridwidth = 1;
         gbc.weightx = 0;
-        JLabel intervalLabel = new JLabel("Idle dummy interval:");
-        intervalLabel.setForeground(DarkTheme.TEXT_PRIMARY);
+        intervalLabel = new JLabel("Idle dummy interval:");
         body.add(intervalLabel, gbc);
 
         gbc.gridx = 1;
         gbc.weightx = 1.0;
         gbc.insets = new Insets(3, 8, 3, 0);
-        intervalCombo.setBackground(DarkTheme.BG_PANEL);
-        intervalCombo.setForeground(DarkTheme.TEXT_PRIMARY);
-        intervalCombo.setFont(DarkTheme.UI_FONT);
-        intervalCombo.setFocusable(false);
+        ModernUi.styleComboBox(intervalCombo);
         body.add(intervalCombo, gbc);
 
         gbc.gridx = 0;
         gbc.gridy = 3;
         gbc.gridwidth = 2;
         gbc.insets = new Insets(4, 0, 0, 0);
-        JLabel hint = new JLabel(
+        trafficHint = new JLabel(
                 "Hides message sizes and timing; receivers drop dummy packets after ECDSA verification.");
-        hint.setForeground(DarkTheme.TEXT_MUTED);
-        hint.setFont(DarkTheme.UI_FONT);
-        body.add(hint, gbc);
+        trafficHint.setFont(DarkTheme.UI_FONT.deriveFont(11.5f));
+        body.add(trafficHint, gbc);
 
         panel.add(body, BorderLayout.CENTER);
 
         JPanel bottom = new JPanel(new BorderLayout(8, 0));
-        bottom.setBackground(DarkTheme.BG_SURFACE);
-        trafficStatusLabel.setForeground(DarkTheme.TEXT_MUTED);
+        bottom.setOpaque(false);
         trafficStatusLabel.setFont(DarkTheme.UI_FONT);
-        DarkTheme.styleButton(applyTrafficButton, DarkTheme.ButtonStyle.PRIMARY);
+        ModernUi.styleButton(applyTrafficButton, DarkTheme.ButtonStyle.PRIMARY);
         applyTrafficButton.addActionListener(e -> onApplyTraffic());
         bottom.add(trafficStatusLabel, BorderLayout.CENTER);
         bottom.add(applyTrafficButton, BorderLayout.EAST);
@@ -233,40 +296,32 @@ public final class SettingsDialog extends JDialog {
     }
 
     private JPanel buildDuressSection() {
-        JPanel panel = new JPanel(new BorderLayout(8, 8));
-        panel.setBackground(DarkTheme.BG_SURFACE);
-        panel.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(10, 12, 10, 12)));
+        ModernUi.ModernCardPanel panel = new ModernUi.ModernCardPanel(14, true);
+        panel.setLayout(new BorderLayout(8, 8));
+        panel.setBorder(BorderFactory.createEmptyBorder(12, 14, 12, 14));
 
-        JLabel title = new JLabel("Duress Password (Panic Wipe)");
-        title.setForeground(DarkTheme.ACCENT);
-        title.setFont(DarkTheme.UI_FONT_BOLD);
-        panel.add(title, BorderLayout.NORTH);
+        duressTitle = new JLabel("Duress Password (Panic Wipe)");
+        duressTitle.setFont(DarkTheme.UI_FONT_BOLD);
+        panel.add(duressTitle, BorderLayout.NORTH);
 
         JPanel center = new JPanel(new BorderLayout(0, 8));
-        center.setBackground(DarkTheme.BG_SURFACE);
+        center.setOpaque(false);
 
-        JTextArea info = new JTextArea(duressAvailable
+        duressInfoArea = new JTextArea(duressAvailable
                 ? "Configure a local duress password (minimum " + AuthCrypto.MIN_DURESS_PASSWORD_LENGTH
                         + " characters, different from your normal password). Only a salted PBKDF2 "
                         + "hash is stored locally. Entering it at login deletes this account's local "
                         + "directory and opens an offline decoy session."
                 : "Duress password requires an account vault (log in with an account to configure it).");
-        info.setEditable(false);
-        info.setLineWrap(true);
-        info.setWrapStyleWord(true);
-        info.setFocusable(false);
-        info.setBackground(DarkTheme.BG_PANEL);
-        info.setForeground(DarkTheme.TEXT_MUTED);
-        info.setFont(DarkTheme.UI_FONT);
-        info.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(8, 10, 8, 10)));
-        center.add(info, BorderLayout.NORTH);
+        duressInfoArea.setEditable(false);
+        duressInfoArea.setLineWrap(true);
+        duressInfoArea.setWrapStyleWord(true);
+        duressInfoArea.setFocusable(false);
+        duressInfoArea.setFont(DarkTheme.UI_FONT.deriveFont(12f));
+        center.add(duressInfoArea, BorderLayout.NORTH);
 
         JPanel form = new JPanel(new GridBagLayout());
-        form.setBackground(DarkTheme.BG_SURFACE);
+        form.setOpaque(false);
         GridBagConstraints gbc = new GridBagConstraints();
         gbc.insets = new Insets(4, 4, 4, 4);
         gbc.fill = GridBagConstraints.HORIZONTAL;
@@ -278,15 +333,14 @@ public final class SettingsDialog extends JDialog {
         gbc.gridx = 0;
         gbc.gridy = 3;
         gbc.gridwidth = 2;
-        statusLabel.setForeground(DarkTheme.TEXT_MUTED);
         statusLabel.setFont(DarkTheme.UI_FONT);
         form.add(statusLabel, gbc);
         center.add(form, BorderLayout.CENTER);
         panel.add(center, BorderLayout.CENTER);
 
         JPanel bottom = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
-        bottom.setBackground(DarkTheme.BG_SURFACE);
-        DarkTheme.styleButton(saveButton, DarkTheme.ButtonStyle.SECONDARY);
+        bottom.setOpaque(false);
+        ModernUi.styleButton(saveButton, DarkTheme.ButtonStyle.SECONDARY);
         saveButton.addActionListener(e -> onSave());
         bottom.add(saveButton);
         panel.add(bottom, BorderLayout.SOUTH);
@@ -301,6 +355,50 @@ public final class SettingsDialog extends JDialog {
         return panel;
     }
 
+    private void applyTheme(ThemePalette p) {
+        if (rootPanel != null) {
+            rootPanel.setBackground(p.canvasBg);
+        }
+        if (themeTitle != null) {
+            themeTitle.setForeground(p.accentHighlight);
+        }
+        if (themeLabel != null) {
+            themeLabel.setForeground(p.textPrimary);
+        }
+        if (themeHint != null) {
+            themeHint.setForeground(p.textMuted);
+        }
+        if (trafficTitle != null) {
+            trafficTitle.setForeground(p.accentHighlight);
+        }
+        if (intervalLabel != null) {
+            intervalLabel.setForeground(p.textPrimary);
+        }
+        if (trafficHint != null) {
+            trafficHint.setForeground(p.textMuted);
+        }
+        if (duressTitle != null) {
+            duressTitle.setForeground(p.accentHighlight);
+        }
+        if (duressInfoArea != null) {
+            duressInfoArea.setBackground(p.inputBg);
+            duressInfoArea.setForeground(p.textMuted);
+            duressInfoArea.setBorder(new ModernUi.RoundedInputBorder(new Insets(8, 10, 8, 10), 10, null));
+        }
+        for (JLabel lbl : duressRowLabels) {
+            lbl.setForeground(p.textPrimary);
+        }
+        ModernUi.styleCheckBox(paddingCheckBox, null);
+        ModernUi.styleCheckBox(dummyCheckBox, null);
+        ModernUi.styleComboBox(intervalCombo);
+        ModernUi.styleTextInput(currentPasswordField);
+        ModernUi.styleTextInput(duressPasswordField);
+        ModernUi.styleTextInput(confirmDuressField);
+        trafficStatusLabel.setForeground(p.textMuted);
+        statusLabel.setForeground(p.textMuted);
+        repaint();
+    }
+
     private void onApplyTraffic() {
         IntervalChoice selected = (IntervalChoice) intervalCombo.getSelectedItem();
         long intervalMs = selected != null ? selected.ms() : 3_000L;
@@ -308,37 +406,36 @@ public final class SettingsDialog extends JDialog {
                 paddingCheckBox.isSelected(),
                 dummyCheckBox.isSelected(),
                 intervalMs);
+        ThemePalette p = ThemeManager.current();
         if (trafficSaver == null) {
-            trafficStatusLabel.setForeground(DarkTheme.SUCCESS_FG);
+            trafficStatusLabel.setForeground(p.verifiedFg);
             trafficStatusLabel.setText("Applied.");
             return;
         }
         try {
             trafficSaver.save(settings);
-            trafficStatusLabel.setForeground(DarkTheme.SUCCESS_FG);
+            trafficStatusLabel.setForeground(p.verifiedFg);
             trafficStatusLabel.setText(
                     "Saved: padding=" + (settings.paddingEnabled() ? "ON" : "OFF")
                             + ", dummy=" + (settings.dummyEnabled() ? "ON" : "OFF") + ".");
         } catch (Exception ex) {
-            trafficStatusLabel.setForeground(DarkTheme.DANGER_FG);
+            trafficStatusLabel.setForeground(p.dangerFg);
             trafficStatusLabel.setText(ex.getMessage());
         }
     }
 
-    private static void addRow(
+    private void addRow(
             JPanel panel, GridBagConstraints gbc, int row, String label, JPasswordField field) {
         gbc.gridx = 0;
         gbc.gridy = row;
         gbc.weightx = 0;
         JLabel lbl = new JLabel(label);
-        lbl.setForeground(DarkTheme.TEXT_PRIMARY);
+        duressRowLabels.add(lbl);
         panel.add(lbl, gbc);
 
         gbc.gridx = 1;
         gbc.weightx = 1.0;
-        field.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(5, 8, 5, 8)));
+        ModernUi.styleTextInput(field);
         panel.add(field, gbc);
     }
 
@@ -409,7 +506,7 @@ public final class SettingsDialog extends JDialog {
         duressPasswordField.setEnabled(!busy && duressAvailable);
         confirmDuressField.setEnabled(!busy && duressAvailable);
         if (message != null) {
-            statusLabel.setForeground(DarkTheme.TEXT_MUTED);
+            statusLabel.setForeground(ThemeManager.current().textMuted);
             statusLabel.setText(message);
         }
     }
@@ -419,7 +516,8 @@ public final class SettingsDialog extends JDialog {
     }
 
     private void setStatus(String message, boolean error) {
-        statusLabel.setForeground(error ? DarkTheme.DANGER_FG : DarkTheme.SUCCESS_FG);
+        ThemePalette p = ThemeManager.current();
+        statusLabel.setForeground(error ? p.dangerFg : p.verifiedFg);
         statusLabel.setText(message);
     }
 

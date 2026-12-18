@@ -12,6 +12,8 @@ import com.e2ee.server.AccountStore;
 import com.e2ee.server.ChatServer;
 
 import javax.swing.BorderFactory;
+import javax.swing.Box;
+import javax.swing.BoxLayout;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JFrame;
@@ -22,13 +24,18 @@ import javax.swing.JPasswordField;
 import javax.swing.JTextField;
 import javax.swing.SwingWorker;
 import java.awt.BorderLayout;
+import java.awt.Component;
+import java.awt.Dimension;
 import java.awt.FlowLayout;
+import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
 import java.security.KeyPair;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -51,42 +58,93 @@ public final class RegisterFrame extends JFrame {
     private final JButton backButton = new JButton("Back to Login");
     private final JLabel statusLabel = new JLabel(" ");
 
+    private ModernUi.AmbientPanel ambientRoot;
+    private JLabel topBrandLabel;
+    private JLabel titleLabel;
+    private JLabel subtitleLabel;
+    private final List<JLabel> fieldLabels = new ArrayList<>();
+    private Runnable themeUnsub;
+
     public RegisterFrame(String host, String port, String room) {
         this(host, port, room, TlsSocketFactory.ClientTlsConfig.fromProperties().enabled());
     }
 
     public RegisterFrame(String host, String port, String room, boolean tlsEnabled) {
         super("E2EE Chat - Register");
-        this.hostField = new JTextField(host == null || host.isBlank() ? "127.0.0.1" : host, 20);
+        this.hostField = new JTextField(host == null || host.isBlank() ? "127.0.0.1" : host, 22);
         this.portField = new JTextField(
-                port == null || port.isBlank() ? String.valueOf(ChatServer.DEFAULT_PORT) : port, 20);
-        this.roomField = new JTextField(room == null || room.isBlank() ? "general" : room, 20);
+                port == null || port.isBlank() ? String.valueOf(ChatServer.DEFAULT_PORT) : port, 22);
+        this.roomField = new JTextField(room == null || room.isBlank() ? "general" : room, 22);
         this.tlsCheckBox.setSelected(tlsEnabled);
 
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
         setResizable(false);
         buildUi();
+        applyTheme(ThemeManager.current());
+        themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
         pack();
         setLocationRelativeTo(null);
     }
 
-    private void buildUi() {
-        JPanel root = new JPanel(new BorderLayout(12, 12));
-        root.setBackground(DarkTheme.BG_PANEL);
-        root.setBorder(BorderFactory.createEmptyBorder(16, 18, 16, 18));
+    @Override
+    public void dispose() {
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
+        super.dispose();
+    }
 
-        JLabel banner = new JLabel("Create E2EE Account (Zero-Knowledge Auth + Encrypted Local Vault)");
-        banner.setOpaque(true);
-        banner.setBackground(DarkTheme.BG_SURFACE);
-        banner.setForeground(DarkTheme.ACCENT);
-        banner.setFont(DarkTheme.UI_FONT_BOLD);
-        banner.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(8, 10, 8, 10)));
-        root.add(banner, BorderLayout.NORTH);
+    private void buildUi() {
+        ambientRoot = new ModernUi.AmbientPanel(false);
+        ambientRoot.setLayout(new BorderLayout(0, 14));
+        ambientRoot.setBorder(BorderFactory.createEmptyBorder(18, 24, 24, 24));
+
+        JPanel topBar = new JPanel(new BorderLayout(10, 0));
+        topBar.setOpaque(false);
+        topBrandLabel = new JLabel("E2EE Messenger");
+        topBrandLabel.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(14f));
+        JPanel brandWrap = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        brandWrap.setOpaque(false);
+        brandWrap.add(new ModernUi.ShieldEmblem(22));
+        brandWrap.add(topBrandLabel);
+        topBar.add(brandWrap, BorderLayout.WEST);
+
+        JPanel themeWrap = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        themeWrap.setOpaque(false);
+        ModernUi.ThemeSelector themeSelector = new ModernUi.ThemeSelector(true);
+        themeSelector.setPreferredSize(new Dimension(156, 28));
+        themeWrap.add(themeSelector);
+        topBar.add(themeWrap, BorderLayout.EAST);
+        ambientRoot.add(topBar, BorderLayout.NORTH);
+
+        ModernUi.ModernCardPanel card = new ModernUi.ModernCardPanel(18, true, true);
+        card.setLayout(new BorderLayout(0, 16));
+        card.setBorder(BorderFactory.createEmptyBorder(24, 26, 22, 26));
+
+        JPanel hero = new JPanel();
+        hero.setLayout(new BoxLayout(hero, BoxLayout.Y_AXIS));
+        hero.setOpaque(false);
+
+        ModernUi.ShieldEmblem shield = new ModernUi.ShieldEmblem(46);
+        shield.setAlignmentX(Component.CENTER_ALIGNMENT);
+        hero.add(shield);
+        hero.add(Box.createVerticalStrut(10));
+
+        titleLabel = new JLabel("Create E2EE Account");
+        titleLabel.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(Font.BOLD, 18f));
+        titleLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
+        hero.add(titleLabel);
+        hero.add(Box.createVerticalStrut(4));
+
+        subtitleLabel = new JLabel("Zero-Knowledge Auth  •  Encrypted Local Vault");
+        subtitleLabel.setFont(DarkTheme.UI_FONT.deriveFont(12f));
+        subtitleLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
+        hero.add(subtitleLabel);
+        card.add(hero, BorderLayout.NORTH);
 
         JPanel form = new JPanel(new GridBagLayout());
-        form.setBackground(DarkTheme.BG_PANEL);
+        form.setOpaque(false);
         GridBagConstraints gbc = new GridBagConstraints();
         gbc.insets = new Insets(5, 6, 5, 6);
         gbc.fill = GridBagConstraints.HORIZONTAL;
@@ -98,21 +156,20 @@ public final class RegisterFrame extends JFrame {
         addRow(form, gbc, 4, "Confirm Password:", confirmField);
         addRow(form, gbc, 5, "Initial Room:", roomField);
 
-        DarkTheme.styleCheckBox(tlsCheckBox, DarkTheme.BG_PANEL);
+        ModernUi.styleCheckBox(tlsCheckBox, null);
         tlsCheckBox.setToolTipText(
                 "Optional SSLSocket TLS (uses -De2ee.tls.truststore if set, otherwise accepts self-signed dev cert)");
         gbc.gridx = 1;
         gbc.gridy = 6;
         gbc.weightx = 1.0;
         form.add(tlsCheckBox, gbc);
-        root.add(form, BorderLayout.CENTER);
+        card.add(form, BorderLayout.CENTER);
 
-        statusLabel.setForeground(DarkTheme.TEXT_MUTED);
-        DarkTheme.styleButton(registerButton, DarkTheme.ButtonStyle.PRIMARY);
+        ModernUi.styleButton(registerButton, DarkTheme.ButtonStyle.PRIMARY, new Insets(7, 18, 7, 18));
         registerButton.addActionListener(e -> onRegister());
         getRootPane().setDefaultButton(registerButton);
 
-        DarkTheme.styleButton(backButton, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(backButton, DarkTheme.ButtonStyle.SECONDARY, new Insets(7, 14, 7, 14));
         backButton.addActionListener(e -> {
             new LoginFrame(
                     hostField.getText().trim(),
@@ -124,33 +181,65 @@ public final class RegisterFrame extends JFrame {
         });
 
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        buttons.setBackground(DarkTheme.BG_PANEL);
+        buttons.setOpaque(false);
         buttons.add(backButton);
         buttons.add(registerButton);
 
-        JPanel footer = new JPanel(new BorderLayout(8, 0));
-        footer.setBackground(DarkTheme.BG_PANEL);
+        JPanel footer = new JPanel(new BorderLayout(10, 0));
+        footer.setOpaque(false);
+        statusLabel.setFont(DarkTheme.UI_FONT.deriveFont(12f));
         footer.add(statusLabel, BorderLayout.WEST);
         footer.add(buttons, BorderLayout.EAST);
-        root.add(footer, BorderLayout.SOUTH);
+        card.add(footer, BorderLayout.SOUTH);
 
-        setContentPane(root);
+        JPanel centerWrap = new JPanel(new GridBagLayout());
+        centerWrap.setOpaque(false);
+        centerWrap.add(card);
+        ambientRoot.add(centerWrap, BorderLayout.CENTER);
+
+        setContentPane(ambientRoot);
     }
 
-    private static void addRow(JPanel panel, GridBagConstraints gbc, int row, String label, JTextField field) {
+    private void addRow(JPanel panel, GridBagConstraints gbc, int row, String label, JTextField field) {
         gbc.gridx = 0;
         gbc.gridy = row;
         gbc.weightx = 0;
         JLabel lbl = new JLabel(label);
-        lbl.setForeground(DarkTheme.TEXT_PRIMARY);
+        lbl.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(12.5f));
+        fieldLabels.add(lbl);
         panel.add(lbl, gbc);
 
         gbc.gridx = 1;
         gbc.weightx = 1.0;
-        field.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(5, 8, 5, 8)));
+        ModernUi.styleTextInput(field);
         panel.add(field, gbc);
+    }
+
+    private void applyTheme(ThemePalette p) {
+        if (ambientRoot != null) {
+            ambientRoot.syncAnimationWithTheme();
+        }
+        if (topBrandLabel != null) {
+            topBrandLabel.setForeground(p.textPrimary);
+        }
+        if (titleLabel != null) {
+            titleLabel.setForeground(p.textPrimary);
+        }
+        if (subtitleLabel != null) {
+            subtitleLabel.setForeground(p.textMuted);
+        }
+        for (JLabel lbl : fieldLabels) {
+            lbl.setForeground(p.textPrimary);
+        }
+        statusLabel.setForeground(p.textMuted);
+        ModernUi.styleCheckBox(tlsCheckBox, null);
+        ModernUi.styleTextInput(hostField);
+        ModernUi.styleTextInput(portField);
+        ModernUi.styleTextInput(usernameField);
+        ModernUi.styleTextInput(passwordField);
+        ModernUi.styleTextInput(confirmField);
+        ModernUi.styleTextInput(roomField);
+        repaint();
     }
 
     private void onRegister() {

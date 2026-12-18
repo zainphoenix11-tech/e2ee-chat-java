@@ -54,59 +54,89 @@ public final class ServerInspectorDialog extends JDialog {
     private final Deque<WireFrameEntry> entries = new ArrayDeque<>(MAX_FRAMES);
     private final JLabel countLabel = new JLabel("0 / " + MAX_FRAMES + " frames");
     private final JTextArea logArea = new JTextArea();
+    private JPanel rootPanel;
+    private JLabel descLabel;
+    private JScrollPane logScroll;
+    private Runnable themeUnsub;
 
     public ServerInspectorDialog(JFrame owner) {
         super(owner, "What the Server Sees (Last " + MAX_FRAMES + " Raw Frames)", false);
-        setMinimumSize(new Dimension(760, 420));
+        setMinimumSize(new Dimension(780, 440));
         buildUi();
+        applyTheme(ThemeManager.current());
+        themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
         pack();
         setLocationRelativeTo(owner);
         refreshText();
     }
 
+    @Override
+    public void dispose() {
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
+        super.dispose();
+    }
+
     private void buildUi() {
-        JPanel root = new JPanel(new BorderLayout(8, 8));
-        root.setBackground(DarkTheme.BG_PANEL);
-        root.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        rootPanel = new JPanel(new BorderLayout(8, 10));
+        rootPanel.setBorder(BorderFactory.createEmptyBorder(12, 14, 12, 14));
 
-        JPanel header = new JPanel(new BorderLayout(8, 0));
-        header.setBackground(DarkTheme.BG_SURFACE);
-        header.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(6, 10, 6, 10)));
+        ModernUi.ModernCardPanel header = new ModernUi.ModernCardPanel(12, true);
+        header.setLayout(new BorderLayout(8, 0));
+        header.setBorder(BorderFactory.createEmptyBorder(8, 12, 8, 12));
 
-        JLabel desc = new JLabel(
+        descLabel = new JLabel(
                 "Relay sees only routing metadata (type, room, from), wrapped user IDs, and opaque ciphertext.");
-        desc.setForeground(DarkTheme.TEXT_PRIMARY);
-        countLabel.setForeground(DarkTheme.ACCENT);
         countLabel.setFont(DarkTheme.UI_FONT_BOLD);
 
-        header.add(desc, BorderLayout.WEST);
+        header.add(descLabel, BorderLayout.WEST);
         header.add(countLabel, BorderLayout.EAST);
-        root.add(header, BorderLayout.NORTH);
+        rootPanel.add(header, BorderLayout.NORTH);
 
         logArea.setEditable(false);
         logArea.setLineWrap(true);
         logArea.setWrapStyleWord(false);
-        logArea.setBackground(DarkTheme.BG_PRIMARY);
-        logArea.setForeground(DarkTheme.TEXT_PRIMARY);
         logArea.setFont(DarkTheme.MONO_FONT);
-        logArea.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
-        root.add(new JScrollPane(logArea), BorderLayout.CENTER);
+        logArea.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
+        logScroll = new JScrollPane(logArea);
+        ModernUi.styleScrollPane(logScroll, true);
+        rootPanel.add(logScroll, BorderLayout.CENTER);
 
         JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        footer.setBackground(DarkTheme.BG_PANEL);
+        footer.setOpaque(false);
         JButton clearBtn = new JButton("Clear");
-        DarkTheme.styleButton(clearBtn, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(clearBtn, DarkTheme.ButtonStyle.SECONDARY);
         clearBtn.addActionListener(e -> clearEntries());
         JButton closeBtn = new JButton("Close");
-        DarkTheme.styleButton(closeBtn, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(closeBtn, DarkTheme.ButtonStyle.SECONDARY);
         closeBtn.addActionListener(e -> setVisible(false));
         footer.add(clearBtn);
         footer.add(closeBtn);
-        root.add(footer, BorderLayout.SOUTH);
+        rootPanel.add(footer, BorderLayout.SOUTH);
 
-        setContentPane(root);
+        setContentPane(rootPanel);
+    }
+
+    private void applyTheme(ThemePalette p) {
+        if (rootPanel != null) {
+            rootPanel.setBackground(p.canvasBg);
+        }
+        if (descLabel != null) {
+            descLabel.setForeground(p.textPrimary);
+        }
+        countLabel.setForeground(p.accentHighlight);
+        logArea.setBackground(p.codeBg);
+        logArea.setForeground(p.codeText);
+        logArea.setCaretColor(p.codeText);
+        logArea.setSelectionColor(p.primaryStart);
+        logArea.setSelectedTextColor(p.selectionForeground());
+        if (logScroll != null) {
+            ModernUi.styleScrollPane(logScroll, true);
+            logScroll.getViewport().setBackground(p.codeBg);
+        }
+        repaint();
     }
 
     /**

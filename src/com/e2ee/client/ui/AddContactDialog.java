@@ -23,7 +23,6 @@ import java.util.Locale;
 
 /**
  * Modal dialog to add a contact by username using a {@code LOOKUP_KEYS} directory check.
- * Server-returned keys are stored only for mismatch detection, never blindly trusted.
  */
 public final class AddContactDialog extends JDialog {
 
@@ -37,6 +36,10 @@ public final class AddContactDialog extends JDialog {
     private final JButton addButton = new JButton("Add Contact");
     private final JButton cancelButton = new JButton("Cancel");
 
+    private JPanel rootPanel;
+    private JLabel infoLabel;
+    private JLabel userLabel;
+    private Runnable themeUnsub;
     private AuthClient.DirectoryKeys result;
 
     private AddContactDialog(
@@ -45,11 +48,22 @@ public final class AddContactDialog extends JDialog {
         this.client = client;
         this.selfUsername = ContactStore.canonicalize(selfUsername);
         this.contactStore = contactStore;
-        setMinimumSize(new Dimension(420, 195));
+        setMinimumSize(new Dimension(440, 215));
         setResizable(false);
         buildUi();
+        applyTheme(ThemeManager.current());
+        themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
         pack();
         setLocationRelativeTo(owner);
+    }
+
+    @Override
+    public void dispose() {
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
+        super.dispose();
     }
 
     public static AuthClient.DirectoryKeys prompt(
@@ -60,18 +74,20 @@ public final class AddContactDialog extends JDialog {
     }
 
     private void buildUi() {
-        JPanel root = new JPanel(new BorderLayout(10, 10));
-        root.setBackground(DarkTheme.BG_PANEL);
-        root.setBorder(BorderFactory.createEmptyBorder(14, 16, 14, 16));
+        rootPanel = new JPanel(new BorderLayout(10, 12));
+        rootPanel.setBorder(BorderFactory.createEmptyBorder(16, 18, 16, 18));
 
-        JLabel info = new JLabel(
+        ModernUi.ModernCardPanel card = new ModernUi.ModernCardPanel(14, true);
+        card.setLayout(new BorderLayout(10, 12));
+        card.setBorder(BorderFactory.createEmptyBorder(14, 16, 14, 16));
+
+        infoLabel = new JLabel(
                 "<html>Enter a username to look up their directory keys. "
                         + "Keys from the server are checked against their signed hello (never blindly trusted).</html>");
-        info.setForeground(DarkTheme.TEXT_MUTED);
-        root.add(info, BorderLayout.NORTH);
+        card.add(infoLabel, BorderLayout.NORTH);
 
         JPanel form = new JPanel(new GridBagLayout());
-        form.setBackground(DarkTheme.BG_PANEL);
+        form.setOpaque(false);
         GridBagConstraints gbc = new GridBagConstraints();
         gbc.insets = new Insets(4, 4, 4, 4);
         gbc.fill = GridBagConstraints.HORIZONTAL;
@@ -79,60 +95,74 @@ public final class AddContactDialog extends JDialog {
         gbc.gridx = 0;
         gbc.gridy = 0;
         gbc.weightx = 0;
-        JLabel userLbl = new JLabel("Username:");
-        userLbl.setForeground(DarkTheme.TEXT_PRIMARY);
-        form.add(userLbl, gbc);
+        userLabel = new JLabel("Username:");
+        userLabel.setFont(DarkTheme.UI_FONT_BOLD);
+        form.add(userLabel, gbc);
 
         gbc.gridx = 1;
         gbc.weightx = 1.0;
-        usernameField.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(5, 8, 5, 8)));
+        ModernUi.styleTextInput(usernameField);
         usernameField.addActionListener(e -> onAdd());
         form.add(usernameField, gbc);
 
         gbc.gridx = 0;
         gbc.gridy = 1;
         gbc.gridwidth = 2;
-        statusLabel.setForeground(DarkTheme.DANGER_FG);
         form.add(statusLabel, gbc);
 
-        root.add(form, BorderLayout.CENTER);
+        card.add(form, BorderLayout.CENTER);
+        rootPanel.add(card, BorderLayout.CENTER);
 
         JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        footer.setBackground(DarkTheme.BG_PANEL);
-        DarkTheme.styleButton(cancelButton, DarkTheme.ButtonStyle.SECONDARY);
+        footer.setOpaque(false);
+        ModernUi.styleButton(cancelButton, DarkTheme.ButtonStyle.SECONDARY);
         cancelButton.addActionListener(e -> dispose());
-        DarkTheme.styleButton(addButton, DarkTheme.ButtonStyle.PRIMARY);
+        ModernUi.styleButton(addButton, DarkTheme.ButtonStyle.PRIMARY);
         addButton.addActionListener(e -> onAdd());
         footer.add(cancelButton);
         footer.add(addButton);
-        root.add(footer, BorderLayout.SOUTH);
+        rootPanel.add(footer, BorderLayout.SOUTH);
 
         getRootPane().setDefaultButton(addButton);
-        setContentPane(root);
+        setContentPane(rootPanel);
+    }
+
+    private void applyTheme(ThemePalette p) {
+        if (rootPanel != null) {
+            rootPanel.setBackground(p.canvasBg);
+        }
+        if (infoLabel != null) {
+            infoLabel.setForeground(p.textMuted);
+        }
+        if (userLabel != null) {
+            userLabel.setForeground(p.textPrimary);
+        }
+        statusLabel.setForeground(p.dangerFg);
+        ModernUi.styleTextInput(usernameField);
+        repaint();
     }
 
     private void onAdd() {
+        ThemePalette p = ThemeManager.current();
         String raw = usernameField.getText().trim();
         if (!AccountStore.isValidUsername(raw)) {
-            statusLabel.setForeground(DarkTheme.DANGER_FG);
+            statusLabel.setForeground(p.dangerFg);
             statusLabel.setText("Username must be 3-32 letters, numbers, or underscores.");
             return;
         }
         String canonical = raw.toLowerCase(Locale.ROOT);
         if (canonical.equals(selfUsername)) {
-            statusLabel.setForeground(DarkTheme.DANGER_FG);
+            statusLabel.setForeground(p.dangerFg);
             statusLabel.setText("You cannot add yourself as a contact.");
             return;
         }
         if (contactStore.contains(canonical)) {
-            statusLabel.setForeground(DarkTheme.DANGER_FG);
+            statusLabel.setForeground(p.dangerFg);
             statusLabel.setText(canonical + " is already in your contacts.");
             return;
         }
         if (contactStore.size() >= ContactStore.MAX_CONTACTS) {
-            statusLabel.setForeground(DarkTheme.DANGER_FG);
+            statusLabel.setForeground(p.dangerFg);
             statusLabel.setText("Contact limit reached (max " + ContactStore.MAX_CONTACTS + ").");
             return;
         }
@@ -154,8 +184,9 @@ public final class AddContactDialog extends JDialog {
             @Override
             protected void done() {
                 setBusy(false, " ");
+                ThemePalette cur = ThemeManager.current();
                 if (failure != null) {
-                    statusLabel.setForeground(DarkTheme.DANGER_FG);
+                    statusLabel.setForeground(cur.dangerFg);
                     statusLabel.setText(failure.getMessage());
                     return;
                 }
@@ -163,7 +194,7 @@ public final class AddContactDialog extends JDialog {
                     result = get();
                     dispose();
                 } catch (Exception ex) {
-                    statusLabel.setForeground(DarkTheme.DANGER_FG);
+                    statusLabel.setForeground(cur.dangerFg);
                     statusLabel.setText(ex.getMessage());
                 }
             }
@@ -172,9 +203,10 @@ public final class AddContactDialog extends JDialog {
     }
 
     private void setBusy(boolean busy, String message) {
+        ThemePalette p = ThemeManager.current();
         addButton.setEnabled(!busy);
         usernameField.setEnabled(!busy);
-        statusLabel.setForeground(busy ? DarkTheme.TEXT_MUTED : DarkTheme.DANGER_FG);
+        statusLabel.setForeground(busy ? p.textMuted : p.dangerFg);
         statusLabel.setText(message);
     }
 }

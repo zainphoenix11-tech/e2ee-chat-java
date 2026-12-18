@@ -30,7 +30,7 @@ import java.util.Map;
  * outgoing/incoming chunks and a {@link JFileChooser} save action for verified received files
  * (Spec 3.2).
  */
-public final class FileTransferPanel extends JPanel {
+public final class FileTransferPanel extends ModernUi.ModernCardPanel {
 
     private static final long serialVersionUID = 1L;
 
@@ -69,35 +69,59 @@ public final class FileTransferPanel extends JPanel {
     private final JPanel listPanel = new JPanel();
     private final JLabel headerLabel = new JLabel("Encrypted File Transfers");
     private final JButton clearDoneButton = new JButton("Clear Finished");
+    private final JScrollPane scroll;
     private String currentRoomId = "";
+    private Runnable themeUnsub;
 
     public FileTransferPanel() {
-        setLayout(new BorderLayout(0, 4));
-        setBackground(DarkTheme.BG_SURFACE);
-        setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(6, 8, 6, 8)));
+        super(12, true);
+        setLayout(new BorderLayout(0, 6));
+        setBorder(BorderFactory.createEmptyBorder(8, 10, 8, 10));
 
         JPanel top = new JPanel(new BorderLayout(8, 0));
-        top.setBackground(DarkTheme.BG_SURFACE);
+        top.setOpaque(false);
         headerLabel.setFont(DarkTheme.UI_FONT_BOLD);
-        headerLabel.setForeground(DarkTheme.TEXT_PRIMARY);
         top.add(headerLabel, BorderLayout.WEST);
 
-        DarkTheme.styleButton(
-                clearDoneButton, DarkTheme.ButtonStyle.SECONDARY, new Insets(2, 8, 2, 8));
+        ModernUi.styleButton(
+                clearDoneButton, DarkTheme.ButtonStyle.SECONDARY, new Insets(3, 9, 3, 9), 8);
         clearDoneButton.addActionListener(e -> clearFinishedForCurrentRoom());
         top.add(clearDoneButton, BorderLayout.EAST);
         add(top, BorderLayout.NORTH);
 
         listPanel.setLayout(new BoxLayout(listPanel, BoxLayout.Y_AXIS));
-        listPanel.setBackground(DarkTheme.BG_PRIMARY);
-        JScrollPane scroll = new JScrollPane(listPanel);
+        listPanel.setOpaque(false);
+        scroll = new JScrollPane(listPanel);
         scroll.setPreferredSize(new Dimension(0, 128));
-        scroll.getVerticalScrollBar().setUnitIncrement(12);
+        ModernUi.styleScrollPane(scroll, false);
+        scroll.getViewport().setOpaque(false);
         add(scroll, BorderLayout.CENTER);
 
+        applyTheme(ThemeManager.current());
         setVisible(false);
+    }
+
+    @Override
+    public void addNotify() {
+        super.addNotify();
+        if (themeUnsub == null) {
+            themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
+        }
+    }
+
+    @Override
+    public void removeNotify() {
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
+        super.removeNotify();
+    }
+
+    private void applyTheme(ThemePalette p) {
+        headerLabel.setForeground(p.textPrimary);
+        rebuildForCurrentRoom();
+        repaint();
     }
 
     public void setCurrentRoom(String roomId) {
@@ -242,7 +266,7 @@ public final class FileTransferPanel extends JPanel {
         headerLabel.setText("Encrypted File Transfers (" + roomEntries.size() + ")");
         for (TransferEntry entry : roomEntries) {
             listPanel.add(buildEntryRow(entry));
-            listPanel.add(Box.createVerticalStrut(4));
+            listPanel.add(Box.createVerticalStrut(5));
         }
         setVisible(true);
         revalidate();
@@ -250,37 +274,37 @@ public final class FileTransferPanel extends JPanel {
     }
 
     private JPanel buildEntryRow(TransferEntry entry) {
-        JPanel row = new JPanel(new BorderLayout(8, 2));
-        row.setBackground(DarkTheme.BG_SURFACE);
-        row.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(
-                        entry.failed ? DarkTheme.DANGER : DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(5, 8, 5, 8)));
-        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 58));
+        ThemePalette p = ThemeManager.current();
+        ModernUi.ModernCardPanel row = new ModernUi.ModernCardPanel(10, false);
+        row.setLayout(new BorderLayout(8, 4));
+        row.setBorder(BorderFactory.createEmptyBorder(6, 10, 6, 10));
+        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 62));
         row.setAlignmentX(Component.LEFT_ALIGNMENT);
 
         String dirLabel = entry.outgoing ? "To " + entry.peer : "From " + entry.peer;
         JLabel title = new JLabel(entry.fileName + "   [" + dirLabel + "]");
         title.setFont(DarkTheme.UI_FONT_BOLD);
-        title.setForeground(entry.failed ? DarkTheme.DANGER_FG : DarkTheme.TEXT_PRIMARY);
+        title.setForeground(entry.failed ? p.dangerFg : p.textPrimary);
         row.add(title, BorderLayout.NORTH);
 
         JProgressBar progressBar = new JProgressBar(0, entry.totalChunks);
         progressBar.setValue(Math.min(entry.completedChunks, entry.totalChunks));
         progressBar.setString(entry.statusText);
-        DarkTheme.styleProgressBar(progressBar);
+        ModernUi.styleProgressBar(progressBar);
         if (entry.failed) {
-            progressBar.setForeground(DarkTheme.DANGER);
+            progressBar.setForeground(p.dangerColor);
         } else if (entry.finished) {
-            progressBar.setForeground(new java.awt.Color(0x22, 0xC5, 0x5E));
+            progressBar.setForeground(p.onlineColor);
+        } else {
+            progressBar.setForeground(p.primaryStart);
         }
         row.add(progressBar, BorderLayout.CENTER);
 
         if (!entry.outgoing && entry.finished && !entry.failed && entry.verifiedBytes != null) {
             JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
-            right.setBackground(DarkTheme.BG_SURFACE);
+            right.setOpaque(false);
             JButton saveBtn = new JButton("Save...");
-            DarkTheme.styleButton(saveBtn, DarkTheme.ButtonStyle.PRIMARY, new Insets(3, 10, 3, 10));
+            ModernUi.styleButton(saveBtn, DarkTheme.ButtonStyle.PRIMARY, new Insets(3, 10, 3, 10), 8);
             saveBtn.addActionListener(e -> saveVerifiedFile(entry));
             right.add(saveBtn);
             row.add(right, BorderLayout.EAST);

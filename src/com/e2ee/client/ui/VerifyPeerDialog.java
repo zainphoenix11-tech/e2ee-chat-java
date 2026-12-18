@@ -11,17 +11,19 @@ import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JTextArea;
+import java.awt.BasicStroke;
 import java.awt.BorderLayout;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
+import java.awt.Graphics;
+import java.awt.Graphics2D;
 import java.awt.GridLayout;
+import java.awt.RenderingHints;
+import java.awt.geom.RoundRectangle2D;
 
 /**
  * Out-of-band key verification dialog per peer (Spec 3.3).
- * Works both for normal peers (with "Mark as verified" and verified badge) and for blocked
- * peers whose keys changed (displaying OLD vs NEW fingerprints with "Accept new key" and
- * "Keep old key").
  */
 public final class VerifyPeerDialog extends JDialog {
 
@@ -36,8 +38,16 @@ public final class VerifyPeerDialog extends JDialog {
     }
 
     private final String peerId;
-    private final JLabel badgeLabel = new JLabel();
+    private final ModernUi.PillBadge badgeLabel =
+            new ModernUi.PillBadge("", ModernUi.PillBadge.Tone.NEUTRAL, false);
     private JButton markVerifiedButton;
+    private JPanel rootPanel;
+    private JLabel titleLabel;
+    private JTextArea explanationArea;
+    private JLabel oldCardLabel;
+    private JLabel newCardLabel;
+    private boolean showComparison;
+    private Runnable themeUnsub;
 
     public VerifyPeerDialog(
             JFrame owner,
@@ -50,10 +60,21 @@ public final class VerifyPeerDialog extends JDialog {
             Actions actions) {
         super(owner, "Verify Peer - " + displayName, true);
         this.peerId = peerId;
-        setMinimumSize(new Dimension(isBlocked && pendingNewFingerprint != null ? 680 : 520, 320));
+        setMinimumSize(new Dimension(isBlocked && pendingNewFingerprint != null ? 700 : 540, 340));
         buildUi(displayName, currentFingerprint, pendingNewFingerprint, isVerified, isBlocked, actions);
+        applyTheme(ThemeManager.current());
+        themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
         pack();
         setLocationRelativeTo(owner);
+    }
+
+    @Override
+    public void dispose() {
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
+        super.dispose();
     }
 
     private void buildUi(
@@ -63,35 +84,27 @@ public final class VerifyPeerDialog extends JDialog {
             boolean initialVerified,
             boolean isBlocked,
             Actions actions) {
-        JPanel root = new JPanel(new BorderLayout(10, 10));
-        root.setBackground(DarkTheme.BG_PANEL);
-        root.setBorder(BorderFactory.createEmptyBorder(14, 16, 14, 16));
+        rootPanel = new JPanel(new BorderLayout(10, 12));
+        rootPanel.setBorder(BorderFactory.createEmptyBorder(16, 18, 16, 18));
 
-        // Header: Peer name + verification/blocked badge.
-        JPanel header = new JPanel(new BorderLayout(10, 0));
-        header.setBackground(DarkTheme.BG_SURFACE);
-        header.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(8, 12, 8, 12)));
+        ModernUi.ModernCardPanel header = new ModernUi.ModernCardPanel(12, true);
+        header.setLayout(new BorderLayout(10, 0));
+        header.setBorder(BorderFactory.createEmptyBorder(10, 14, 10, 14));
 
-        JLabel title = new JLabel("Verify " + displayName + " (" + peerId + ")");
-        title.setFont(DarkTheme.UI_FONT_BOLD);
-        title.setForeground(DarkTheme.TEXT_PRIMARY);
+        titleLabel = new JLabel("Verify " + displayName + " (" + peerId + ")");
+        titleLabel.setFont(DarkTheme.UI_FONT_BOLD);
 
-        badgeLabel.setOpaque(true);
-        badgeLabel.setFont(DarkTheme.UI_FONT_BOLD);
         applyBadgeState(initialVerified, isBlocked);
 
-        header.add(title, BorderLayout.WEST);
+        header.add(titleLabel, BorderLayout.WEST);
         header.add(badgeLabel, BorderLayout.EAST);
-        root.add(header, BorderLayout.NORTH);
+        rootPanel.add(header, BorderLayout.NORTH);
 
-        // Body: either key-change side-by-side comparison (blocked) or single fingerprint view.
         JPanel body = new JPanel();
         body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
-        body.setBackground(DarkTheme.BG_PANEL);
+        body.setOpaque(false);
 
-        boolean showComparison = isBlocked && pendingNewFingerprint != null;
+        showComparison = isBlocked && pendingNewFingerprint != null;
         String explanationText = showComparison
                 ? displayName + "'s public keys changed since you first pinned them (possible MITM "
                         + "interception or a new client session). Messages to and from " + displayName
@@ -101,21 +114,20 @@ public final class VerifyPeerDialog extends JDialog {
                         + "(voice call or in person). If the 4 hex groups, 6 color blocks, and "
                         + "6 words match on both screens, nobody is intercepting your chat.";
 
-        JTextArea explanation = new JTextArea(explanationText);
-        explanation.setEditable(false);
-        explanation.setLineWrap(true);
-        explanation.setWrapStyleWord(true);
-        explanation.setFocusable(false);
-        explanation.setBackground(DarkTheme.BG_PANEL);
-        explanation.setForeground(showComparison ? DarkTheme.DANGER_FG : DarkTheme.TEXT_MUTED);
-        explanation.setFont(DarkTheme.UI_FONT);
-        explanation.setBorder(BorderFactory.createEmptyBorder(0, 2, 8, 2));
-        explanation.setAlignmentX(Component.LEFT_ALIGNMENT);
-        body.add(explanation);
+        explanationArea = new JTextArea(explanationText);
+        explanationArea.setEditable(false);
+        explanationArea.setLineWrap(true);
+        explanationArea.setWrapStyleWord(true);
+        explanationArea.setFocusable(false);
+        explanationArea.setOpaque(false);
+        explanationArea.setFont(DarkTheme.UI_FONT);
+        explanationArea.setBorder(BorderFactory.createEmptyBorder(0, 2, 10, 2));
+        explanationArea.setAlignmentX(Component.LEFT_ALIGNMENT);
+        body.add(explanationArea);
 
         if (showComparison) {
             JPanel compareGrid = new JPanel(new GridLayout(1, 2, 10, 0));
-            compareGrid.setBackground(DarkTheme.BG_PANEL);
+            compareGrid.setOpaque(false);
             compareGrid.setAlignmentX(Component.LEFT_ALIGNMENT);
 
             compareGrid.add(buildLabeledFingerprintCard("OLD fingerprint (trusted)", currentFingerprint, false));
@@ -127,21 +139,20 @@ public final class VerifyPeerDialog extends JDialog {
             body.add(fpPanel);
         }
         body.add(Box.createVerticalGlue());
-        root.add(body, BorderLayout.CENTER);
+        rootPanel.add(body, BorderLayout.CENTER);
 
-        // Footer actions.
         JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        footer.setBackground(DarkTheme.BG_PANEL);
+        footer.setOpaque(false);
 
         if (showComparison) {
             JButton keepOldBtn = new JButton("Keep old key");
-            DarkTheme.styleButton(keepOldBtn, DarkTheme.ButtonStyle.SECONDARY);
+            ModernUi.styleButton(keepOldBtn, DarkTheme.ButtonStyle.SECONDARY);
             keepOldBtn.addActionListener(e -> {
                 actions.onKeepOldKey(peerId);
                 dispose();
             });
             JButton acceptNewBtn = new JButton("Accept new key");
-            DarkTheme.styleButton(acceptNewBtn, DarkTheme.ButtonStyle.DANGER);
+            ModernUi.styleButton(acceptNewBtn, DarkTheme.ButtonStyle.DANGER);
             acceptNewBtn.addActionListener(e -> {
                 actions.onAcceptNewKey(peerId);
                 dispose();
@@ -151,7 +162,7 @@ public final class VerifyPeerDialog extends JDialog {
         } else {
             markVerifiedButton = new JButton(initialVerified ? "Verified" : "Mark as verified");
             markVerifiedButton.setEnabled(!initialVerified && currentFingerprint != null);
-            DarkTheme.styleButton(markVerifiedButton, DarkTheme.ButtonStyle.PRIMARY);
+            ModernUi.styleButton(markVerifiedButton, DarkTheme.ButtonStyle.PRIMARY);
             markVerifiedButton.addActionListener(e -> {
                 actions.onMarkVerified(peerId);
                 applyBadgeState(true, false);
@@ -162,24 +173,46 @@ public final class VerifyPeerDialog extends JDialog {
         }
 
         JButton closeBtn = new JButton("Close");
-        DarkTheme.styleButton(closeBtn, DarkTheme.ButtonStyle.SECONDARY);
+        ModernUi.styleButton(closeBtn, DarkTheme.ButtonStyle.SECONDARY);
         closeBtn.addActionListener(e -> dispose());
         footer.add(closeBtn);
 
-        root.add(footer, BorderLayout.SOUTH);
-        setContentPane(root);
+        rootPanel.add(footer, BorderLayout.SOUTH);
+        setContentPane(rootPanel);
     }
 
     private JPanel buildLabeledFingerprintCard(String title, Fingerprint fp, boolean highlightDanger) {
-        JPanel card = new JPanel(new BorderLayout(0, 6));
-        card.setBackground(highlightDanger ? DarkTheme.DANGER_BG : DarkTheme.BG_SURFACE);
-        card.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(highlightDanger ? DarkTheme.DANGER : DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(8, 8, 8, 8)));
+        JPanel card = new JPanel(new BorderLayout(0, 6)) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected void paintComponent(Graphics g) {
+                ThemePalette p = ThemeManager.current();
+                Graphics2D g2 = (Graphics2D) g.create();
+                try {
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    RoundRectangle2D.Float rect = new RoundRectangle2D.Float(
+                            0.75f, 0.75f, getWidth() - 1.5f, getHeight() - 1.5f, 12, 12);
+                    g2.setColor(highlightDanger ? p.dangerBg : p.surfaceBg);
+                    g2.fill(rect);
+                    g2.setStroke(new BasicStroke(1.2f));
+                    g2.setColor(highlightDanger ? p.dangerColor : p.border);
+                    g2.draw(rect);
+                } finally {
+                    g2.dispose();
+                }
+            }
+        };
+        card.setOpaque(false);
+        card.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
 
         JLabel header = new JLabel(title);
         header.setFont(DarkTheme.UI_FONT_BOLD);
-        header.setForeground(highlightDanger ? DarkTheme.DANGER_FG : DarkTheme.TEXT_PRIMARY);
+        if (highlightDanger) {
+            newCardLabel = header;
+        } else {
+            oldCardLabel = header;
+        }
         card.add(header, BorderLayout.NORTH);
         card.add(new FingerprintPanel(fp, true), BorderLayout.CENTER);
         return card;
@@ -188,25 +221,35 @@ public final class VerifyPeerDialog extends JDialog {
     private void applyBadgeState(boolean verified, boolean blocked) {
         if (blocked) {
             badgeLabel.setText("Key changed (BLOCKED)");
-            badgeLabel.setBackground(DarkTheme.DANGER_BG);
-            badgeLabel.setForeground(DarkTheme.DANGER_FG);
-            badgeLabel.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createLineBorder(DarkTheme.DANGER, 1),
-                    BorderFactory.createEmptyBorder(3, 8, 3, 8)));
+            badgeLabel.setTone(ModernUi.PillBadge.Tone.DANGER);
+            badgeLabel.setShowDot(false);
         } else if (verified) {
             badgeLabel.setText("Verified");
-            badgeLabel.setBackground(DarkTheme.SUCCESS_BG);
-            badgeLabel.setForeground(DarkTheme.SUCCESS_FG);
-            badgeLabel.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createLineBorder(DarkTheme.SUCCESS_FG, 1),
-                    BorderFactory.createEmptyBorder(3, 8, 3, 8)));
+            badgeLabel.setTone(ModernUi.PillBadge.Tone.SUCCESS);
+            badgeLabel.setShowDot(true);
         } else {
             badgeLabel.setText("Not verified");
-            badgeLabel.setBackground(DarkTheme.BG_PRIMARY);
-            badgeLabel.setForeground(DarkTheme.TEXT_MUTED);
-            badgeLabel.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                    BorderFactory.createEmptyBorder(3, 8, 3, 8)));
+            badgeLabel.setTone(ModernUi.PillBadge.Tone.NEUTRAL);
+            badgeLabel.setShowDot(false);
         }
+    }
+
+    private void applyTheme(ThemePalette p) {
+        if (rootPanel != null) {
+            rootPanel.setBackground(p.canvasBg);
+        }
+        if (titleLabel != null) {
+            titleLabel.setForeground(p.textPrimary);
+        }
+        if (explanationArea != null) {
+            explanationArea.setForeground(showComparison ? p.dangerFg : p.textMuted);
+        }
+        if (oldCardLabel != null) {
+            oldCardLabel.setForeground(p.textPrimary);
+        }
+        if (newCardLabel != null) {
+            newCardLabel.setForeground(p.dangerFg);
+        }
+        repaint();
     }
 }

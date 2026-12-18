@@ -41,52 +41,83 @@ public final class CodePadPanel extends JPanel {
 
     private final JComboBox<String> languageCombo =
             new JComboBox<>(CodePadCodec.ALLOWED_LANGUAGES.toArray(String[]::new));
+    private final JLabel langLabel = new JLabel("Language:");
     private final JLabel revLabel = new JLabel("rev #0");
     private final JLabel lwwNoteLabel = new JLabel(
             "LWW sync (version counter; simultaneous edits may overwrite)");
     private final JButton copyButton = new JButton("Copy All");
     private final JTextArea editorArea = new JTextArea();
+    private JScrollPane editorScroll;
     private final Timer debounceTimer;
 
     private String currentRoomId = "";
     private boolean interactive = false;
     private boolean suppressEvents = false;
+    private Runnable themeUnsub;
 
     public CodePadPanel(
             String localUsername,
             BiConsumer<String, CodePadCodec.CodePadState> sendStateCallback) {
         this.localUsername = localUsername == null ? "" : localUsername;
         this.sendStateCallback = sendStateCallback;
-        setLayout(new BorderLayout(0, 6));
-        setBackground(DarkTheme.BG_PANEL);
-        setBorder(BorderFactory.createEmptyBorder(6, 6, 6, 6));
+        setLayout(new BorderLayout(0, 8));
+        setOpaque(false);
+        setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
 
         add(buildToolbar(), BorderLayout.NORTH);
         add(buildEditor(), BorderLayout.CENTER);
+        applyTheme(ThemeManager.current());
 
         debounceTimer = new Timer(CodePadCodec.DEBOUNCE_MS, e -> flushLocalEdit());
         debounceTimer.setRepeats(false);
     }
 
+    @Override
+    public void addNotify() {
+        super.addNotify();
+        if (themeUnsub == null) {
+            themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
+        }
+    }
+
+    @Override
+    public void removeNotify() {
+        if (themeUnsub != null) {
+            themeUnsub.run();
+            themeUnsub = null;
+        }
+        super.removeNotify();
+    }
+
+    private void applyTheme(ThemePalette p) {
+        langLabel.setForeground(p.textMuted);
+        revLabel.setForeground(p.accentHighlight);
+        lwwNoteLabel.setForeground(p.textMuted);
+        ModernUi.styleComboBox(languageCombo);
+        editorArea.setBackground(p.codeBg);
+        editorArea.setForeground(p.codeText);
+        editorArea.setCaretColor(p.codeText);
+        editorArea.setSelectionColor(p.primaryStart);
+        editorArea.setSelectedTextColor(p.selectionForeground());
+        if (editorScroll != null) {
+            ModernUi.styleScrollPane(editorScroll, true);
+            editorScroll.getViewport().setBackground(p.codeBg);
+        }
+        repaint();
+    }
+
     private JPanel buildToolbar() {
-        JPanel toolbar = new JPanel(new BorderLayout(8, 4));
-        toolbar.setBackground(DarkTheme.BG_SURFACE);
-        toolbar.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(DarkTheme.BORDER, 1),
-                BorderFactory.createEmptyBorder(5, 8, 5, 8)));
+        ModernUi.ModernCardPanel toolbar = new ModernUi.ModernCardPanel(12, true);
+        toolbar.setLayout(new BorderLayout(8, 4));
+        toolbar.setBorder(BorderFactory.createEmptyBorder(7, 12, 7, 12));
 
         JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        left.setBackground(DarkTheme.BG_SURFACE);
+        left.setOpaque(false);
 
-        JLabel langLabel = new JLabel("Language:");
-        langLabel.setForeground(DarkTheme.TEXT_MUTED);
-        langLabel.setFont(DarkTheme.UI_FONT);
+        langLabel.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(12f));
         left.add(langLabel);
 
-        languageCombo.setBackground(DarkTheme.BG_PANEL);
-        languageCombo.setForeground(DarkTheme.TEXT_PRIMARY);
-        languageCombo.setFont(DarkTheme.UI_FONT);
-        languageCombo.setFocusable(false);
+        ModernUi.styleComboBox(languageCombo);
         languageCombo.addActionListener(e -> {
             if (!suppressEvents && interactive && !currentRoomId.isEmpty()) {
                 commitAndSendImmediate();
@@ -94,17 +125,15 @@ public final class CodePadPanel extends JPanel {
         });
         left.add(languageCombo);
 
-        revLabel.setForeground(DarkTheme.ACCENT);
         revLabel.setFont(DarkTheme.UI_FONT_BOLD);
         left.add(revLabel);
 
-        lwwNoteLabel.setForeground(DarkTheme.TEXT_MUTED);
         lwwNoteLabel.setFont(DarkTheme.UI_FONT.deriveFont(11f));
         left.add(lwwNoteLabel);
 
         toolbar.add(left, BorderLayout.WEST);
 
-        DarkTheme.styleButton(copyButton, DarkTheme.ButtonStyle.SECONDARY, new Insets(3, 10, 3, 10));
+        ModernUi.styleButton(copyButton, DarkTheme.ButtonStyle.SECONDARY, new Insets(4, 11, 4, 11), 8);
         copyButton.addActionListener(e -> {
             Toolkit.getDefaultToolkit()
                     .getSystemClipboard()
@@ -119,13 +148,10 @@ public final class CodePadPanel extends JPanel {
     }
 
     private JScrollPane buildEditor() {
-        editorArea.setBackground(DarkTheme.BG_PRIMARY);
-        editorArea.setForeground(DarkTheme.TEXT_PRIMARY);
-        editorArea.setCaretColor(DarkTheme.TEXT_PRIMARY);
         editorArea.setFont(DarkTheme.MONO_FONT);
         editorArea.setTabSize(4);
         editorArea.setLineWrap(false);
-        editorArea.setBorder(BorderFactory.createEmptyBorder(8, 10, 8, 10));
+        editorArea.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
         editorArea.getDocument().addDocumentListener(new DocumentListener() {
             @Override
             public void insertUpdate(DocumentEvent e) {
@@ -142,9 +168,9 @@ public final class CodePadPanel extends JPanel {
                 onEditorChanged();
             }
         });
-        JScrollPane scroll = new JScrollPane(editorArea);
-        scroll.setBorder(BorderFactory.createLineBorder(DarkTheme.BORDER, 1));
-        return scroll;
+        editorScroll = new JScrollPane(editorArea);
+        ModernUi.styleScrollPane(editorScroll, true);
+        return editorScroll;
     }
 
     public void setRoomAndInteractive(String roomId, boolean interactive) {
