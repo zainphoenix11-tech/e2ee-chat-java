@@ -67,9 +67,14 @@ public final class SettingsDialog extends JDialog {
     private final boolean duressAvailable;
 
     private final ModernUi.ThemeSelector themeSelector = new ModernUi.ThemeSelector(false);
+    private final JCheckBox showToolbarButtonsCheckBox =
+            new JCheckBox("Show toolbar buttons on screen");
+    private final JCheckBox showE2eeBannerCheckBox =
+            new JCheckBox("Show E2EE status bar");
     private JLabel themeTitle;
     private JLabel themeLabel;
     private JLabel themeHint;
+    private boolean syncingUiPrefs;
 
     private final JCheckBox paddingCheckBox =
             new JCheckBox("Pad all envelopes to 8192 bytes (split larger payloads)");
@@ -93,6 +98,7 @@ public final class SettingsDialog extends JDialog {
     private final List<JLabel> duressRowLabels = new ArrayList<>();
     private JPanel rootPanel;
     private Runnable themeUnsub;
+    private Runnable uiPrefsUnsub;
 
     public SettingsDialog(JFrame owner, String username, AccountStorage accountStorage) {
         this(
@@ -137,11 +143,13 @@ public final class SettingsDialog extends JDialog {
         dummyCheckBox.setSelected(initial.dummyEnabled());
         selectInterval(initial.dummyIntervalMs());
 
-        setMinimumSize(new Dimension(580, 585));
+        setMinimumSize(new Dimension(580, 625));
         setResizable(false);
         buildUi();
+        syncUiPrefCheckBoxes();
         applyTheme(ThemeManager.current());
         themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
+        uiPrefsUnsub = ThemeManager.onUiPreferencesChanged(this::syncUiPrefCheckBoxes);
         pack();
         setLocationRelativeTo(owner);
     }
@@ -151,6 +159,10 @@ public final class SettingsDialog extends JDialog {
         if (themeUnsub != null) {
             themeUnsub.run();
             themeUnsub = null;
+        }
+        if (uiPrefsUnsub != null) {
+            uiPrefsUnsub.run();
+            uiPrefsUnsub = null;
         }
         super.dispose();
     }
@@ -197,7 +209,7 @@ public final class SettingsDialog extends JDialog {
         panel.setLayout(new BorderLayout(8, 8));
         panel.setBorder(BorderFactory.createEmptyBorder(12, 14, 12, 14));
 
-        themeTitle = new JLabel("Appearance & Live Theme");
+        themeTitle = new JLabel("UI & Appearance");
         themeTitle.setFont(DarkTheme.UI_FONT_BOLD);
         panel.add(themeTitle, BorderLayout.NORTH);
 
@@ -219,9 +231,30 @@ public final class SettingsDialog extends JDialog {
         gbc.insets = new Insets(2, 10, 2, 0);
         body.add(themeSelector, gbc);
 
+        ModernUi.styleCheckBox(showToolbarButtonsCheckBox, null);
+        showToolbarButtonsCheckBox.addActionListener(e -> {
+            if (!syncingUiPrefs) {
+                ThemeManager.setCompactToolbar(!showToolbarButtonsCheckBox.isSelected());
+            }
+        });
+        ModernUi.styleCheckBox(showE2eeBannerCheckBox, null);
+        showE2eeBannerCheckBox.addActionListener(e -> {
+            if (!syncingUiPrefs) {
+                ThemeManager.setShowE2eeBanner(showE2eeBannerCheckBox.isSelected());
+            }
+        });
+
         gbc.gridx = 0;
         gbc.gridy = 1;
         gbc.gridwidth = 2;
+        gbc.insets = new Insets(6, 0, 2, 0);
+        body.add(showToolbarButtonsCheckBox, gbc);
+
+        gbc.gridy = 2;
+        gbc.insets = new Insets(2, 0, 2, 0);
+        body.add(showE2eeBannerCheckBox, gbc);
+
+        gbc.gridy = 3;
         gbc.insets = new Insets(4, 0, 0, 0);
         themeHint = new JLabel(
                 "Switches all open windows, bubbles, code highlighting, and scrollbars immediately.");
@@ -230,6 +263,16 @@ public final class SettingsDialog extends JDialog {
 
         panel.add(body, BorderLayout.CENTER);
         return panel;
+    }
+
+    private void syncUiPrefCheckBoxes() {
+        syncingUiPrefs = true;
+        try {
+            showToolbarButtonsCheckBox.setSelected(!ThemeManager.isCompactToolbar());
+            showE2eeBannerCheckBox.setSelected(ThemeManager.isShowE2eeBanner());
+        } finally {
+            syncingUiPrefs = false;
+        }
     }
 
     private JPanel buildTrafficSection() {
@@ -251,6 +294,8 @@ public final class SettingsDialog extends JDialog {
         gbc.fill = GridBagConstraints.HORIZONTAL;
         gbc.insets = new Insets(3, 0, 3, 0);
 
+        ModernUi.styleCheckBox(showToolbarButtonsCheckBox, null);
+        ModernUi.styleCheckBox(showE2eeBannerCheckBox, null);
         ModernUi.styleCheckBox(paddingCheckBox, null);
         ModernUi.styleCheckBox(dummyCheckBox, null);
 
@@ -388,6 +433,8 @@ public final class SettingsDialog extends JDialog {
         for (JLabel lbl : duressRowLabels) {
             lbl.setForeground(p.textPrimary);
         }
+        ModernUi.styleCheckBox(showToolbarButtonsCheckBox, null);
+        ModernUi.styleCheckBox(showE2eeBannerCheckBox, null);
         ModernUi.styleCheckBox(paddingCheckBox, null);
         ModernUi.styleCheckBox(dummyCheckBox, null);
         ModernUi.styleComboBox(intervalCombo);

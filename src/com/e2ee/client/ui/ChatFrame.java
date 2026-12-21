@@ -26,6 +26,7 @@ import javax.crypto.SecretKey;
 import javax.swing.BorderFactory;
 import javax.swing.DefaultListModel;
 import javax.swing.JButton;
+import javax.swing.JCheckBoxMenuItem;
 import javax.swing.JComboBox;
 import javax.swing.JDialog;
 import javax.swing.JFileChooser;
@@ -42,7 +43,6 @@ import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.BorderLayout;
-import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
@@ -114,7 +114,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
             new ModernUi.PillBadge("", ModernUi.PillBadge.Tone.ACCENT, false);
     private final JLabel statusLabel = new JLabel("Connecting...");
     private final JLabel roomLabel = new JLabel();
-    private final JLabel offlineBanner = new JLabel();
+    private final ModernUi.RoundedNoticeBanner offlineBanner = new ModernUi.RoundedNoticeBanner();
     private final JTabbedPane conversationTabs = new JTabbedPane();
     private final CodeMessagePane transcriptPane = new CodeMessagePane();
     private final FileTransferPanel fileTransferPanel = new FileTransferPanel();
@@ -128,9 +128,13 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private final JComboBox<EphemeralMessageManager.TimerOption> timerCombo =
             new JComboBox<>(EphemeralMessageManager.TimerOption.values());
     private final JButton sendButton = new JButton("Send");
+    private final JButton menuButton = new JButton("Menu");
     private final JButton p2pButton = new JButton("LAN / P2P");
     private final JButton groupVaultButton = new JButton("Group Vault");
     private final JButton settingsButton = new JButton("Settings");
+    private final JButton trafficMonitorBtn = new JButton("Traffic Monitor");
+    private final JButton inspectorBtn = new JButton("What Server Sees");
+    private JButton disconnectBtn;
     private final ServerInspectorDialog inspectorDialog;
     private final TrafficMonitorPanel trafficMonitorPanel;
     private final JDialog trafficMonitorDialog;
@@ -144,15 +148,21 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     private Timer fileTimeoutTimer;
 
     private ModernUi.AmbientPanel ambientRoot;
+    private ModernUi.ModernCardPanel e2eeBannerCard;
+    private JPanel topStack;
+    private JPanel rightHeader;
+    private ModernUi.ModernPopupMenu headerMenuPopup;
+    private JCheckBoxMenuItem menuShowToolbarCheckItem;
+    private JCheckBoxMenuItem menuShowE2eeCheckItem;
     private JLabel timerLabel;
     private JLabel membersHeader;
     private JScrollPane transcriptScroll;
     private JScrollPane messageScroll;
     private JScrollPane membersScroll;
-    private boolean offlineBannerDanger;
     private StatusTone statusTone = StatusTone.MUTED;
     private MailboxTone mailboxTone = MailboxTone.ACCENT;
     private Runnable themeUnsub;
+    private Runnable uiPrefsUnsub;
 
     private enum StatusTone {
         MUTED,
@@ -481,6 +491,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         buildUi();
         applyTheme(ThemeManager.current());
         themeUnsub = ThemeManager.onThemeChanged(this::applyTheme);
+        uiPrefsUnsub = ThemeManager.onUiPreferencesChanged(this::applyUiPreferences);
         ephemeralManager.bindSwingTimer((nowMs, expiredCount) -> {
             transcriptPane.updateEphemeralCountdowns(nowMs);
             if (expiredCount > 0) {
@@ -530,19 +541,20 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         ambientRoot.setBorder(BorderFactory.createEmptyBorder(10, 12, 12, 12));
 
         // Top section: E2EE security status + connection/room header + key change banner.
-        JPanel topStack = new JPanel(new BorderLayout(0, 8));
+        topStack = new JPanel(new BorderLayout(0, 8));
         topStack.setOpaque(false);
 
-        ModernUi.ModernCardPanel bannerCard = new ModernUi.ModernCardPanel(11, false);
-        bannerCard.setLayout(new BorderLayout(8, 0));
-        bannerCard.setBorder(BorderFactory.createEmptyBorder(6, 12, 6, 12));
+        e2eeBannerCard = new ModernUi.ModernCardPanel(11, false);
+        e2eeBannerCard.setLayout(new BorderLayout(8, 0));
+        e2eeBannerCard.setBorder(BorderFactory.createEmptyBorder(6, 12, 6, 12));
         JPanel bannerLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
         bannerLeft.setOpaque(false);
         bannerLeft.add(new ModernUi.ShieldEmblem(18));
         e2eeBanner.setFont(DarkTheme.UI_FONT_BOLD.deriveFont(12.5f));
         bannerLeft.add(e2eeBanner);
-        bannerCard.add(bannerLeft, BorderLayout.CENTER);
-        topStack.add(bannerCard, BorderLayout.NORTH);
+        e2eeBannerCard.add(bannerLeft, BorderLayout.CENTER);
+        e2eeBannerCard.setVisible(ThemeManager.isShowE2eeBanner());
+        topStack.add(e2eeBannerCard, BorderLayout.NORTH);
 
         ModernUi.ModernCardPanel headerBar = new ModernUi.ModernCardPanel(14, true);
         headerBar.setLayout(new BorderLayout(8, 0));
@@ -560,7 +572,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         leftHeader.add(mailboxBadge);
         leftHeader.add(statusLabel);
 
-        JPanel rightHeader = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        rightHeader = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         rightHeader.setOpaque(false);
 
         ModernUi.ThemeSelector themeSelector = new ModernUi.ThemeSelector(true);
@@ -568,25 +580,37 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         rightHeader.add(themeSelector);
 
         Insets headerBtnPad = new Insets(5, 10, 5, 10);
+        ModernUi.styleMenuButton(menuButton, new Insets(5, 11, 5, 11), 9);
+        buildHeaderMenuPopup();
+        menuButton.addActionListener(e -> {
+            if (headerMenuPopup.isVisible()) {
+                headerMenuPopup.setVisible(false);
+            } else {
+                syncHeaderMenuToggles();
+                Dimension pref = headerMenuPopup.getPreferredSize();
+                int x = Math.min(0, menuButton.getWidth() - pref.width);
+                headerMenuPopup.show(menuButton, x, menuButton.getHeight() + 4);
+            }
+        });
+        rightHeader.add(menuButton);
+
         ModernUi.styleButton(p2pButton, DarkTheme.ButtonStyle.SECONDARY, headerBtnPad, 9);
         p2pButton.addActionListener(e -> openP2pDialog());
         ModernUi.styleButton(groupVaultButton, DarkTheme.ButtonStyle.SECONDARY, headerBtnPad, 9);
         groupVaultButton.addActionListener(e -> openGroupVaultDialog());
         ModernUi.styleButton(settingsButton, DarkTheme.ButtonStyle.SECONDARY, headerBtnPad, 9);
         settingsButton.addActionListener(e -> openSettingsDialog());
-        JButton trafficMonitorBtn = new JButton("Traffic Monitor");
         ModernUi.styleButton(trafficMonitorBtn, DarkTheme.ButtonStyle.SECONDARY, headerBtnPad, 9);
         trafficMonitorBtn.addActionListener(e -> {
             trafficMonitorDialog.setVisible(true);
             trafficMonitorDialog.toFront();
         });
-        JButton inspectorBtn = new JButton("What Server Sees");
         ModernUi.styleButton(inspectorBtn, DarkTheme.ButtonStyle.SECONDARY, headerBtnPad, 9);
         inspectorBtn.addActionListener(e -> {
             inspectorDialog.setVisible(true);
             inspectorDialog.toFront();
         });
-        JButton disconnectBtn = new JButton(
+        disconnectBtn = new JButton(
                 p2pOnlyMode
                         ? "Exit P2P"
                         : ((accountStorage != null || decoyMode) ? "Log Out" : "Disconnect"));
@@ -622,6 +646,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         }
         rightHeader.add(inspectorBtn);
         rightHeader.add(disconnectBtn);
+        applyUiPreferences();
 
         headerBar.add(leftHeader, BorderLayout.WEST);
         headerBar.add(rightHeader, BorderLayout.EAST);
@@ -636,8 +661,6 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         JPanel centerPanel = new JPanel(new BorderLayout(0, 8));
         centerPanel.setOpaque(false);
 
-        offlineBanner.setOpaque(true);
-        offlineBanner.setFont(DarkTheme.UI_FONT_BOLD);
         offlineBanner.setVisible(false);
         centerPanel.add(offlineBanner, BorderLayout.NORTH);
 
@@ -775,13 +798,79 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         membersList.repaint();
         applyStatusForeground(p);
         if (offlineBanner.isVisible()) {
-            applyOfflineBannerStyle(offlineBannerDanger);
+            offlineBanner.applyStyle();
+        }
+        if (headerMenuPopup != null) {
+            headerMenuPopup.applyTheme();
         }
         if (mailboxBadge.isVisible()) {
             applyMailboxBadgeTone(mailboxTone);
         }
         updateE2eeBanner();
         repaint();
+    }
+
+    private void buildHeaderMenuPopup() {
+        headerMenuPopup = new ModernUi.ModernPopupMenu();
+        if (!decoyMode) {
+            headerMenuPopup.addActionItem("LAN / P2P", this::openP2pDialog);
+        }
+        headerMenuPopup.addActionItem("Group Vault", this::openGroupVaultDialog);
+        if (!decoyMode) {
+            headerMenuPopup.addActionItem("Traffic Monitor", () -> {
+                trafficMonitorDialog.setVisible(true);
+                trafficMonitorDialog.toFront();
+            });
+        }
+        headerMenuPopup.addActionItem("What Server Sees", () -> {
+            inspectorDialog.setVisible(true);
+            inspectorDialog.toFront();
+        });
+        headerMenuPopup.addActionItem("Settings", this::openSettingsDialog);
+        headerMenuPopup.addDivider();
+        menuShowToolbarCheckItem = headerMenuPopup.addToggleItem(
+                "Show toolbar buttons on screen",
+                !ThemeManager.isCompactToolbar(),
+                checked -> ThemeManager.setCompactToolbar(!checked));
+        menuShowE2eeCheckItem = headerMenuPopup.addToggleItem(
+                "Show E2EE status bar",
+                ThemeManager.isShowE2eeBanner(),
+                ThemeManager::setShowE2eeBanner);
+    }
+
+    private void syncHeaderMenuToggles() {
+        if (menuShowToolbarCheckItem != null) {
+            menuShowToolbarCheckItem.setSelected(!ThemeManager.isCompactToolbar());
+        }
+        if (menuShowE2eeCheckItem != null) {
+            menuShowE2eeCheckItem.setSelected(ThemeManager.isShowE2eeBanner());
+        }
+    }
+
+    private void applyUiPreferences() {
+        boolean compact = ThemeManager.isCompactToolbar();
+        menuButton.setVisible(compact);
+        p2pButton.setVisible(!compact && !decoyMode);
+        groupVaultButton.setVisible(!compact);
+        settingsButton.setVisible(!compact);
+        trafficMonitorBtn.setVisible(!compact && !decoyMode);
+        inspectorBtn.setVisible(!compact);
+        if (e2eeBannerCard != null) {
+            e2eeBannerCard.setVisible(ThemeManager.isShowE2eeBanner());
+        }
+        syncHeaderMenuToggles();
+        if (rightHeader != null) {
+            rightHeader.revalidate();
+            rightHeader.repaint();
+        }
+        if (topStack != null) {
+            topStack.revalidate();
+            topStack.repaint();
+        }
+        if (ambientRoot != null) {
+            ambientRoot.revalidate();
+            ambientRoot.repaint();
+        }
     }
 
     private void applyStatusForeground(ThemePalette p) {
@@ -1223,9 +1312,9 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         if (p2pPeer != null) {
             boolean connected = isRoomTransportConnected(currentRoom);
             if (!connected) {
-                offlineBanner.setText("Direct P2P peer '" + p2pPeer
+                applyOfflineBannerStyle(false);
+                offlineBanner.setBannerText("Direct P2P peer '" + p2pPeer
                         + "' is disconnected. Reconnect via LAN / P2P to send messages.");
-                offlineBanner.setVisible(true);
                 messageArea.setEnabled(false);
                 timerCombo.setEnabled(false);
                 sendButton.setEnabled(false);
@@ -1255,7 +1344,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 boolean blocked = session.isPeerBlocked(dmPeer);
                 if (!connected) {
                     applyOfflineBannerStyle(false);
-                    offlineBanner.setText(decoyMode
+                    offlineBanner.setBannerText(decoyMode
                             ? dmPeer + " is offline."
                             : dmPeer + " is offline (you are disconnected from the server).");
                     setComposerEnabled(false, false, false);
@@ -1264,7 +1353,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 }
                 if (blocked) {
                     applyOfflineBannerStyle(true);
-                    offlineBanner.setText(dmPeer
+                    offlineBanner.setBannerText(dmPeer
                             + " is offline and BLOCKED due to a key change. Resolve the security warning above.");
                     setComposerEnabled(false, false, false);
                     revalidate();
@@ -1272,14 +1361,14 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
                 }
                 if (!hasPinnedKey) {
                     applyOfflineBannerStyle(false);
-                    offlineBanner.setText(dmPeer
+                    offlineBanner.setBannerText(dmPeer
                             + " is offline. Waiting for first online E2EE hello handshake before sending.");
                     setComposerEnabled(false, false, false);
                     revalidate();
                     return;
                 }
                 applyOfflineBannerStyle(false);
-                offlineBanner.setText("Offline Mailbox: " + dmPeer
+                offlineBanner.setBannerText("Offline Mailbox: " + dmPeer
                         + " is offline. Encrypted text, files, and vault shares will be queued (7-day expiry).");
                 setComposerEnabled(true, true, false);
                 revalidate();
@@ -1297,16 +1386,7 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
     }
 
     private void applyOfflineBannerStyle(boolean danger) {
-        this.offlineBannerDanger = danger;
-        ThemePalette p = ThemeManager.current();
-        Color bg = danger ? p.dangerBg : p.warningBg;
-        Color fg = danger ? p.dangerFg : p.warningFg;
-        Color border = danger ? p.dangerColor : p.warningBorder;
-        offlineBanner.setBackground(bg);
-        offlineBanner.setForeground(fg);
-        offlineBanner.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(border, 1),
-                BorderFactory.createEmptyBorder(7, 10, 7, 10)));
+        offlineBanner.applyStyle(danger);
         offlineBanner.setVisible(true);
     }
 
@@ -2519,6 +2599,10 @@ public final class ChatFrame extends JFrame implements ChatClientListener {
         if (themeUnsub != null) {
             themeUnsub.run();
             themeUnsub = null;
+        }
+        if (uiPrefsUnsub != null) {
+            uiPrefsUnsub.run();
+            uiPrefsUnsub = null;
         }
         for (CompletableFuture<Boolean> pendingSave : pendingMailboxSaves) {
             pendingSave.complete(false);

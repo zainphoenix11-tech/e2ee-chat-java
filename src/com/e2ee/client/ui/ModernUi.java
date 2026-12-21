@@ -6,15 +6,19 @@ import javax.swing.ButtonModel;
 import javax.swing.DefaultListCellRenderer;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
+import javax.swing.JCheckBoxMenuItem;
 import javax.swing.JComboBox;
 import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JList;
+import javax.swing.JMenuItem;
 import javax.swing.JPanel;
+import javax.swing.JPopupMenu;
 import javax.swing.JProgressBar;
 import javax.swing.JScrollBar;
 import javax.swing.JScrollPane;
 import javax.swing.JSpinner;
+import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
@@ -25,8 +29,11 @@ import javax.swing.border.Border;
 import javax.swing.plaf.basic.BasicButtonUI;
 import javax.swing.plaf.basic.BasicComboBoxUI;
 import javax.swing.plaf.basic.BasicComboPopup;
+import javax.swing.plaf.basic.BasicMenuItemUI;
 import javax.swing.plaf.basic.BasicProgressBarUI;
 import javax.swing.plaf.basic.BasicScrollBarUI;
+import javax.swing.plaf.basic.BasicSplitPaneDivider;
+import javax.swing.plaf.basic.BasicSplitPaneUI;
 import javax.swing.plaf.basic.BasicTabbedPaneUI;
 import javax.swing.plaf.basic.ComboPopup;
 import javax.swing.text.JTextComponent;
@@ -73,6 +80,7 @@ public final class ModernUi {
     public static final String PROP_BUTTON_STYLE = "e2ee.buttonStyle";
     public static final String PROP_BUTTON_PADDING = "e2ee.buttonPadding";
     public static final String PROP_BUTTON_RADIUS = "e2ee.buttonRadius";
+    public static final String PROP_MENU_BUTTON = "e2ee.menuButton";
     private static final String PROP_FOCUS_WIRED = "e2ee.focusWired";
     private static final String PROP_COMBO_STYLED = "e2ee.comboStyled";
 
@@ -135,6 +143,28 @@ public final class ModernUi {
             button.setFont(DarkTheme.UI_FONT_BOLD);
         }
         button.repaint();
+    }
+
+    public static void styleMenuButton(JButton button, Insets padding, int radius) {
+        if (button == null) {
+            return;
+        }
+        button.putClientProperty(PROP_MENU_BUTTON, Boolean.TRUE);
+        styleButton(button, DarkTheme.ButtonStyle.SECONDARY, padding, radius);
+    }
+
+    public static void styleSplitPane(JSplitPane split) {
+        if (split == null) {
+            return;
+        }
+        split.setOpaque(false);
+        split.setBorder(BorderFactory.createEmptyBorder());
+        split.setDividerSize(8);
+        split.setContinuousLayout(true);
+        if (!(split.getUI() instanceof ModernSplitPaneUI)) {
+            split.setUI(new ModernSplitPaneUI());
+        }
+        split.repaint();
     }
 
     public static void styleTextInput(JTextComponent field) {
@@ -342,6 +372,8 @@ public final class ModernUi {
             bar.repaint();
         } else if (c instanceof JCheckBox cb) {
             cb.setForeground(p.textPrimary);
+        } else if (c instanceof JSplitPane sp && sp.getUI() instanceof ModernSplitPaneUI) {
+            sp.repaint();
         } else if (c instanceof JTextComponent tc && tc.getBorder() instanceof RoundedInputBorder) {
             tc.setBackground(p.inputBg);
             tc.setForeground(p.textPrimary);
@@ -553,7 +585,40 @@ public final class ModernUi {
                 g2.draw(shape);
 
                 String text = b.getText();
-                if (text != null && !text.isEmpty()) {
+                boolean menuBtn = Boolean.TRUE.equals(b.getClientProperty(PROP_MENU_BUTTON));
+                if (menuBtn) {
+                    g2.setFont(b.getFont());
+                    FontMetrics fm = g2.getFontMetrics();
+                    int textWidth = text != null ? fm.stringWidth(text) : 0;
+                    int iconW = 11;
+                    int gap1 = textWidth > 0 ? 6 : 0;
+                    int gap2 = 6;
+                    int chevW = 7;
+                    int totalW = iconW + gap1 + textWidth + gap2 + chevW;
+                    float startX = (w - totalW) / 2f;
+                    float cy = h / 2f;
+
+                    g2.setColor(fg);
+                    g2.setStroke(new BasicStroke(1.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    for (int row = -1; row <= 1; row++) {
+                        float ly = cy + row * 3.4f;
+                        g2.draw(new java.awt.geom.Line2D.Float(startX, ly, startX + iconW, ly));
+                    }
+
+                    if (text != null && !text.isEmpty()) {
+                        int textX = Math.round(startX + iconW + gap1);
+                        int textY = (h - fm.getHeight()) / 2 + fm.getAscent();
+                        g2.drawString(text, textX, textY);
+                    }
+
+                    float cx = startX + iconW + gap1 + textWidth + gap2 + chevW / 2f;
+                    Path2D.Float chevron = new Path2D.Float();
+                    chevron.moveTo(cx - 3.5f, cy - 1.5f);
+                    chevron.lineTo(cx, cy + 2.2f);
+                    chevron.lineTo(cx + 3.5f, cy - 1.5f);
+                    g2.setColor(withAlpha(fg, 210));
+                    g2.draw(chevron);
+                } else if (text != null && !text.isEmpty()) {
                     g2.setFont(b.getFont());
                     FontMetrics fm = g2.getFontMetrics();
                     int textWidth = fm.stringWidth(text);
@@ -565,6 +630,15 @@ public final class ModernUi {
             } finally {
                 g2.dispose();
             }
+        }
+
+        @Override
+        public Dimension getPreferredSize(JComponent c) {
+            Dimension d = super.getPreferredSize(c);
+            if (d != null && Boolean.TRUE.equals(c.getClientProperty(PROP_MENU_BUTTON))) {
+                d = new Dimension(d.width + 28, d.height);
+            }
+            return d;
         }
     }
 
@@ -1708,6 +1782,319 @@ public final class ModernUi {
                 unsubscribeHandle = null;
             }
             super.removeNotify();
+        }
+    }
+
+    /**
+     * Transparent, theme-neutral {@link JSplitPane} UI with no visible divider bar or borders,
+     * allowing floating glass cards to sit cleanly over the ambient canvas.
+     */
+    public static final class ModernSplitPaneUI extends BasicSplitPaneUI {
+
+        @Override
+        protected void installDefaults() {
+            super.installDefaults();
+            if (splitPane != null) {
+                splitPane.setOpaque(false);
+                splitPane.setBorder(BorderFactory.createEmptyBorder());
+            }
+            if (divider != null) {
+                divider.setBorder(BorderFactory.createEmptyBorder());
+            }
+        }
+
+        @Override
+        public BasicSplitPaneDivider createDefaultDivider() {
+            BasicSplitPaneDivider customDivider = new BasicSplitPaneDivider(this) {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public void paint(Graphics g) {
+                    // Intentionally empty so the gap between floating cards stays 100% transparent.
+                }
+            };
+            customDivider.setBorder(BorderFactory.createEmptyBorder());
+            return customDivider;
+        }
+    }
+
+    /**
+     * Theme-styled popup menu matching all 4 {@link ThemePalette} presets (dark and light), with
+     * rounded hover pills, custom-painted checkbox toggles, and subtle hairline dividers.
+     */
+    public static final class ModernPopupMenu extends JPopupMenu {
+        private static final long serialVersionUID = 1L;
+
+        public ModernPopupMenu() {
+            applyTheme();
+        }
+
+        public void applyTheme() {
+            ThemePalette p = ThemeManager.current();
+            setOpaque(true);
+            setBackground(p.surfaceBg);
+            Color outerBorder = p.hasGlowingBorders()
+                    ? blend(p.border, p.accentHighlight, 0.25f)
+                    : p.border;
+            setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createLineBorder(outerBorder, 1),
+                    BorderFactory.createEmptyBorder(6, 6, 6, 6)));
+            for (Component child : getComponents()) {
+                if (child instanceof JMenuItem item) {
+                    item.setBackground(p.surfaceBg);
+                    item.setForeground(p.textPrimary);
+                    item.repaint();
+                } else if (child instanceof JComponent jc) {
+                    jc.repaint();
+                }
+            }
+            repaint();
+        }
+
+        public JMenuItem addActionItem(String text, Runnable action) {
+            JMenuItem item = new JMenuItem(text);
+            styleMenuItem(item);
+            if (action != null) {
+                item.addActionListener(e -> action.run());
+            }
+            add(item);
+            return item;
+        }
+
+        public JCheckBoxMenuItem addToggleItem(
+                String text, boolean initialSelected, Consumer<Boolean> onToggle) {
+            JCheckBoxMenuItem item = new JCheckBoxMenuItem(text, initialSelected);
+            styleMenuItem(item);
+            if (onToggle != null) {
+                item.addActionListener(e -> onToggle.accept(item.isSelected()));
+            }
+            add(item);
+            return item;
+        }
+
+        public void addDivider() {
+            JComponent sep = new JComponent() {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public Dimension getPreferredSize() {
+                    return new Dimension(10, 9);
+                }
+
+                @Override
+                public Dimension getMinimumSize() {
+                    return getPreferredSize();
+                }
+
+                @Override
+                public Dimension getMaximumSize() {
+                    return new Dimension(Integer.MAX_VALUE, 9);
+                }
+
+                @Override
+                protected void paintComponent(Graphics g) {
+                    ThemePalette p = ThemeManager.current();
+                    int w = getWidth();
+                    int h = getHeight();
+                    g.setColor(p.surfaceBg);
+                    g.fillRect(0, 0, w, h);
+                    g.setColor(p.border);
+                    int y = h / 2;
+                    g.drawLine(6, y, Math.max(6, w - 6), y);
+                }
+            };
+            sep.setOpaque(true);
+            add(sep);
+        }
+
+        private static void styleMenuItem(JMenuItem item) {
+            ThemePalette p = ThemeManager.current();
+            item.setUI(new ModernMenuItemUI());
+            item.setFont(DarkTheme.UI_FONT);
+            item.setOpaque(true);
+            item.setBackground(p.surfaceBg);
+            item.setForeground(p.textPrimary);
+            item.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 0));
+            item.setBorderPainted(false);
+            item.setFocusPainted(false);
+            item.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        }
+
+        @Override
+        public void show(Component invoker, int x, int y) {
+            applyTheme();
+            super.show(invoker, x, y);
+        }
+    }
+
+    private static final class ModernMenuItemUI extends BasicMenuItemUI {
+
+        @Override
+        protected void installDefaults() {
+            super.installDefaults();
+            ThemePalette p = ThemeManager.current();
+            selectionBackground = p.hoverBg;
+            selectionForeground = p.textPrimary;
+            acceleratorForeground = p.textMuted;
+            acceleratorSelectionForeground = p.textPrimary;
+            defaultTextIconGap = 8;
+        }
+
+        @Override
+        public Dimension getPreferredSize(JComponent c) {
+            JMenuItem item = (JMenuItem) c;
+            Font font = item.getFont() != null ? item.getFont() : DarkTheme.UI_FONT;
+            FontMetrics fm = item.getFontMetrics(font);
+            String text = item.getText() == null ? "" : item.getText();
+            int textW = fm.stringWidth(text);
+            int leftPad = (item instanceof JCheckBoxMenuItem) ? 35 : 12;
+            int rightPad = 18;
+            int height = (item instanceof JCheckBoxMenuItem) ? 32 : 30;
+            return new Dimension(leftPad + textW + rightPad, height);
+        }
+
+        @Override
+        public void paint(Graphics g, JComponent c) {
+            JMenuItem item = (JMenuItem) c;
+            ThemePalette p = ThemeManager.current();
+            int w = item.getWidth();
+            int h = item.getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+
+                g2.setColor(p.surfaceBg);
+                g2.fillRect(0, 0, w, h);
+
+                boolean enabled = item.isEnabled();
+                boolean armed = enabled && item.getModel().isArmed();
+                if (armed) {
+                    RoundRectangle2D.Float pill = new RoundRectangle2D.Float(1f, 1f, w - 2f, h - 2f, 8f, 8f);
+                    g2.setColor(p.hoverBg);
+                    g2.fill(pill);
+                    if (p.hasGlowingBorders()) {
+                        g2.setStroke(new BasicStroke(1f));
+                        g2.setColor(withAlpha(p.glowBorder, 140));
+                        g2.draw(pill);
+                    }
+                }
+
+                int textX;
+                if (item instanceof JCheckBoxMenuItem cb) {
+                    float bx = 10f;
+                    float by = (h - 15f) / 2f;
+                    RoundRectangle2D.Float box = new RoundRectangle2D.Float(bx, by, 15f, 15f, 4.5f, 4.5f);
+                    if (cb.isSelected()) {
+                        if (p.hasPrimaryGradient()) {
+                            g2.setPaint(new GradientPaint(bx, by, p.primaryStart, bx + 15f, by + 15f, p.primaryEnd));
+                        } else {
+                            g2.setColor(p.primaryStart);
+                        }
+                        g2.fill(box);
+                        Path2D.Float check = new Path2D.Float();
+                        check.moveTo(bx + 3.4f, by + 7.7f);
+                        check.lineTo(bx + 6.4f, by + 10.8f);
+                        check.lineTo(bx + 11.6f, by + 4.5f);
+                        g2.setColor(p.btnPrimaryFg);
+                        g2.setStroke(new BasicStroke(1.8f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                        g2.draw(check);
+                    } else {
+                        g2.setColor(p.inputBg);
+                        g2.fill(box);
+                        g2.setStroke(new BasicStroke(1f));
+                        g2.setColor(armed ? p.accentHighlight : p.border);
+                        g2.draw(box);
+                    }
+                    textX = 35;
+                } else {
+                    textX = 12;
+                }
+
+                String text = item.getText();
+                if (text != null && !text.isEmpty()) {
+                    Font font = item.getFont() != null ? item.getFont() : DarkTheme.UI_FONT;
+                    g2.setFont(font);
+                    FontMetrics fm = g2.getFontMetrics();
+                    int textY = (h - fm.getHeight()) / 2 + fm.getAscent();
+                    g2.setColor(enabled ? p.textPrimary : p.btnDisabledFg);
+                    g2.drawString(text, textX, textY);
+                }
+            } finally {
+                g2.dispose();
+            }
+        }
+    }
+
+    /**
+     * Smooth antialiased rounded notification card/pill (12px radius, subtle 1px theme-aware
+     * border, translucent tinted background, generous padding) for offline/security status notices.
+     */
+    public static final class RoundedNoticeBanner extends JPanel {
+        private static final long serialVersionUID = 1L;
+        private final JLabel label = new JLabel();
+        private boolean danger;
+
+        public RoundedNoticeBanner() {
+            setOpaque(false);
+            setLayout(new BorderLayout(10, 0));
+            setBorder(BorderFactory.createEmptyBorder(9, 14, 9, 14));
+            label.setFont(DarkTheme.UI_FONT_BOLD);
+            add(label, BorderLayout.CENTER);
+        }
+
+        public void setMessage(String text, boolean danger) {
+            this.danger = danger;
+            label.setText(text == null ? "" : text);
+            applyStyle();
+        }
+
+        public void setBannerText(String text) {
+            label.setText(text == null ? "" : text);
+            repaint();
+        }
+
+        public String getBannerText() {
+            return label.getText();
+        }
+
+        public void applyStyle(boolean danger) {
+            this.danger = danger;
+            applyStyle();
+        }
+
+        public void applyStyle() {
+            ThemePalette p = ThemeManager.current();
+            label.setForeground(danger ? p.dangerFg : p.warningFg);
+            repaint();
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            ThemePalette p = ThemeManager.current();
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 2 || h <= 2) {
+                return;
+            }
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                RoundRectangle2D.Float rect = new RoundRectangle2D.Float(
+                        0.5f, 0.5f, w - 1f, h - 1f, 12f, 12f);
+                Color baseBg = danger ? p.dangerBg : p.warningBg;
+                Color baseBorder = danger ? p.dangerBorder : p.warningBorder;
+                g2.setColor(withAlpha(baseBg, p.lightMode ? 232 : 205));
+                g2.fill(rect);
+                g2.setStroke(new BasicStroke(1f));
+                g2.setColor(withAlpha(baseBorder, p.lightMode ? 185 : 195));
+                g2.draw(rect);
+            } finally {
+                g2.dispose();
+            }
         }
     }
 }

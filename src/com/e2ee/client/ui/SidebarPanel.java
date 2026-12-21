@@ -177,9 +177,7 @@ public final class SidebarPanel extends JPanel {
     private static JSplitPane createSplit(Component top, Component bottom, double weight) {
         JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, top, bottom);
         split.setResizeWeight(weight);
-        split.setDividerSize(6);
-        split.setBorder(null);
-        split.setOpaque(false);
+        ModernUi.styleSplitPane(split);
         return split;
     }
 
